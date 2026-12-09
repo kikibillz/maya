@@ -1,0 +1,6 @@
+{
+  "name": "Meridian Audit",
+  "description": "Automated financial auditor and cashflow analyst for PDF bank statements and Gmail transaction alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
