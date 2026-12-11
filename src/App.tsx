@@ -118,6 +118,12 @@ async function parseApiJson<T extends { error?: string }>(res: Response): Promis
   try {
     return JSON.parse(raw) as T;
   } catch {
+    if (res.status === 404) {
+      return {
+        error:
+          'Backend audit endpoint (/api) was not found (404). Republish the app or redeploy your latest files with the /api serverless functions.',
+      } as T;
+    }
     if (res.status === 413) {
       return {
         error:
