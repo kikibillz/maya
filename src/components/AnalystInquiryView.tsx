@@ -7,13 +7,8 @@ import type {
   BudgetPreferences,
   StatementDocument,
 } from '../types/audit';
-import {
-  computeFinancialHealthAndRunway,
-  computeMonthlySpikeDigest,
-  computePaydayAndBudgets,
-  computeTaxSummary,
-  type AuditMetricsSummary,
-} from '../lib/auditAnalytics';
+import { type AuditMetricsSummary } from '../lib/auditAnalytics';
+import { answerAnalystQuestionLocally } from '../lib/localAnalystEngine';
 import {
   loadTempAnalystChat,
   saveTempAnalystChat,
@@ -90,102 +85,19 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
     setError(null);
 
     try {
-      const budgetSummary = computePaydayAndBudgets(transactions, budgetPrefs);
-      const taxSummary = computeTaxSummary(transactions);
-      const financialHealth = computeFinancialHealthAndRunway(
+      const answer = answerAnalystQuestionLocally({
+        question: trimmed,
         metrics,
         documents,
-        budgetSummary,
-        budgetPrefs
-      );
-      const monthlySpikeDigest = computeMonthlySpikeDigest(transactions);
-
-      const summaryContext = {
-        currency: metrics.primaryCurrency,
-        totals: {
-          inflows: metrics.totalInflows,
-          outflows: metrics.totalOutflows,
-          netCashflow: metrics.netCashflow,
-          savingsRatePct: metrics.savingsRatePct,
-          totalBankFees: metrics.totalFees,
-          recurringExpenses: metrics.recurringTotal,
-          recoverableSavings: metrics.recoverableSavings,
-          selfTransfersExcludedTotal: metrics.selfTransfersTotal,
-          selfTransfersExcludedCount: metrics.selfTransfersCount,
-        },
-        financialHealth,
-        budgetSummary,
-        taxSummary,
-        monthlySpikeDigest,
-        subscriptions: metrics.subscriptions,
-        categoryBreakdown: metrics.categoryBreakdown,
-        monthlyCashflow: metrics.monthlyBuckets,
-        recipientDirectoryAll: metrics.allRecipients.map((r) => ({
-          name: r.merchant,
-          totalSent: r.total,
-          timesSent: r.sentCount,
-          totalReceived: r.totalReceived,
-          category: r.category,
-          lastDate: r.lastDate,
-        })),
-        documents: documents.map((d) => ({
-          fileName: d.fileName,
-          bankName: d.bankName,
-          periodLabel: d.periodLabel,
-          openingBalance: d.openingBalance,
-          closingBalance: d.closingBalance,
-          reconciled: d.reconciled,
-          reconciliationDelta: d.reconciliationDelta,
-          executiveSummary: d.executiveSummary,
-        })),
-        findings: findings.map((f) => ({
-          severity: f.severity,
-          kind: f.kind,
-          title: f.title,
-          detail: f.detail,
-          impactAmount: f.impactAmount,
-          reviewStatus: f.reviewStatus ?? 'pending',
-        })),
-        totalTransactionsInView: transactions.length,
-        transactionsLedger: transactions.slice(0, 500).map((t) => ({
-          date: t.date,
-          merchant: t.merchant,
-          category: t.category,
-          type: t.type,
-          amount: t.amount,
-          taxTag: t.taxTag ?? 'personal',
-          isSelfTransfer: Boolean(t.isSelfTransfer),
-          flagReason: t.flagReason,
-          isRecurring: t.isRecurring,
-          matchedReceiptSubject: t.matchedReceipt?.subject ?? null,
-        })),
-      };
-
-      const res = await fetch('/api/audit/ask', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: trimmed, summaryContext }),
+        findings,
+        transactions,
+        budgetPrefs,
       });
-
-      const rawText = await res.text();
-      let data: { answer?: string; error?: string } = {};
-      try {
-        data = JSON.parse(rawText);
-      } catch {
-        data = {
-          error: res.ok
-            ? 'Invalid response format.'
-            : `Server error (${res.status}). Please retry.`,
-        };
-      }
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to get analyst response.');
-      }
 
       const analystMsg: AnalystInquiryMessage = {
         id: `a-${Date.now()}`,
         role: 'analyst',
-        content: data.answer || 'No response received.',
+        content: answer,
         timestamp: new Date().toLocaleTimeString([], {
           hour: '2-digit',
           minute: '2-digit',

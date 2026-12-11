@@ -68,6 +68,7 @@ import {
   trackAppEvent,
   trackVisitorSessionStart,
 } from './lib/visitorTracker';
+import { auditFileLocallyInBrowser } from './lib/localStatementAuditor';
 
 function isHiddenAdminLocation(): boolean {
   if (typeof window === 'undefined') return false;
@@ -85,64 +86,6 @@ const TAB_LABELS: Record<NavTab, string> = {
   intake: 'Upload & Emails',
   inquiry: 'Ask Analyst',
 };
-
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? '');
-      const commaIdx = result.indexOf(',');
-      if (commaIdx === -1) {
-        reject(new Error(`Unable to read ${file.name}.`));
-        return;
-      }
-      resolve(result.slice(commaIdx + 1));
-    };
-    reader.onerror = () => reject(new Error(`Failed reading ${file.name}.`));
-    reader.readAsDataURL(file);
-  });
-}
-
-function inferMimeType(file: File): string {
-  if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
-    return 'application/pdf';
-  }
-  if (file.type === 'text/csv' || file.name.toLowerCase().endsWith('.csv')) {
-    return 'text/csv';
-  }
-  return 'text/plain';
-}
-
-async function parseApiJson<T extends { error?: string }>(res: Response): Promise<T> {
-  const raw = await res.text();
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    if (res.status === 404) {
-      return {
-        error:
-          'Backend audit endpoint (/api) was not found (404). Republish the app or redeploy your latest files with the /api serverless functions.',
-      } as T;
-    }
-    if (res.status === 413) {
-      return {
-        error:
-          'This file exceeds the hosting upload payload limit (~3 MB per PDF on serverless hosting). Try splitting by month or uploading a CSV export.',
-      } as T;
-    }
-    if (res.status === 504) {
-      return {
-        error:
-          'The statement took too long to audit in a single request. Try uploading one monthly statement at a time.',
-      } as T;
-    }
-    return {
-      error: res.ok
-        ? 'Received an invalid response format from the server.'
-        : `Request failed with status ${res.status}. Please try again.`,
-    } as T;
-  }
-}
 
 export default function App() {
   const [isAdminRoute, setIsAdminRoute] = useState<boolean>(() =>
@@ -410,32 +353,9 @@ export default function App() {
         }
 
         setUploadProgressLabel(
-          `Auditing ${file.name} (${i + 1} of ${files.length})...`
+          `Auditing ${file.name} locally (${i + 1} of ${files.length})...`
         );
-        const base64Data = await readFileAsBase64(file);
-        const mimeType = inferMimeType(file);
-
-        const res = await fetch('/api/audit/statement', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fileName: file.name,
-            mimeType,
-            base64Data,
-            sourceType: 'pdf_upload',
-          }),
-        });
-
-        const data = await parseApiJson<{
-          error?: string;
-          document: StatementDocument | null;
-          transactions: AuditDataset['transactions'];
-          findings: AuditDataset['findings'];
-        }>(res);
-        if (!res.ok) {
-          throw new Error(data.error || `Failed to audit ${file.name}.`);
-        }
-
+        const data = await auditFileLocallyInBrowser(file);
         mergeAuditResult(data);
         auditedCount += 1;
       }
