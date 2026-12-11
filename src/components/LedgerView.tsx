@@ -8,10 +8,17 @@ import {
   X,
   MailCheck,
   Calendar,
+  Briefcase,
+  Check,
 } from 'lucide-react';
-import type { AuditTransaction, TransactionCategory } from '../types/audit';
+import type {
+  AuditTransaction,
+  TaxTag,
+  TransactionCategory,
+} from '../types/audit';
 import {
   computeRecipientBreakdown,
+  computeTaxSummary,
   exportTransactionsToCsv,
   formatCurrency,
 } from '../lib/auditAnalytics';
@@ -74,6 +81,9 @@ interface LedgerViewProps {
   privacyBlurred: boolean;
   onClearHighlightedIds: () => void;
   onUpdateCategory: (txId: string, category: TransactionCategory) => void;
+  onUpdateTaxTag: (txId: string, taxTag: TaxTag) => void;
+  onBulkUpdateTaxTag: (txIds: string[], taxTag: TaxTag) => void;
+  onToggleSelfTransfer: (txId: string) => void;
 }
 
 export const LedgerView: React.FC<LedgerViewProps> = ({
@@ -87,18 +97,26 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
   privacyBlurred,
   onClearHighlightedIds,
   onUpdateCategory,
+  onUpdateTaxTag,
+  onBulkUpdateTaxTag,
+  onToggleSelfTransfer,
 }) => {
   const [search, setSearch] = useState(initialSearchQuery);
   const [typeFilter, setTypeFilter] = useState<'all' | 'credit' | 'debit'>('all');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'pdf' | 'gmail'>('all');
+  const [taxFilter, setTaxFilter] = useState<'all' | TaxTag>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>(
     initialCategoryFilter
   );
   const [flaggedOnly, setFlaggedOnly] = useState(false);
   const [receiptsOnly, setReceiptsOnly] = useState(false);
+  const [selfTransferFilter, setSelfTransferFilter] = useState<
+    'all' | 'exclude' | 'only'
+  >('all');
   const [sortBy, setSortBy] = useState<'date' | 'amount'>('date');
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
   const [selectedTxId, setSelectedTxId] = useState<string | null>(null);
+  const [justExportedCsv, setJustExportedCsv] = useState(false);
 
   const blur = privacyBlurred ? 'privacy-blur' : '';
 
@@ -123,11 +141,14 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
       if (highlightedIds && !highlightedIds.includes(tx.id)) return false;
       if (typeFilter !== 'all' && tx.type !== typeFilter) return false;
       if (sourceFilter !== 'all' && tx.source !== sourceFilter) return false;
+      if (taxFilter !== 'all' && (tx.taxTag ?? 'personal') !== taxFilter) return false;
       if (categoryFilter !== 'All' && tx.category !== categoryFilter) return false;
       if (flaggedOnly && !tx.flagReason) return false;
       if (receiptsOnly && !tx.matchedReceipt) return false;
+      if (selfTransferFilter === 'exclude' && tx.isSelfTransfer) return false;
+      if (selfTransferFilter === 'only' && !tx.isSelfTransfer) return false;
       if (tokens.length > 0) {
-        const hay = `${tx.merchant} ${tx.description} ${tx.category} ${tx.sourceRef} ${
+        const hay = `${tx.date} ${tx.merchant} ${tx.description} ${tx.category} ${tx.sourceRef} ${
           tx.matchedReceipt?.subject ?? ''
         } ${tx.matchedReceipt?.from ?? ''} ${
           tx.matchedReceipt?.summary ?? ''
@@ -150,17 +171,22 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
     search,
     typeFilter,
     sourceFilter,
+    taxFilter,
     categoryFilter,
     flaggedOnly,
     receiptsOnly,
+    selfTransferFilter,
     sortBy,
     sortDir,
   ]);
 
+  const taxSummary = useMemo(() => computeTaxSummary(filtered), [filtered]);
+  const primaryCurrency = filtered[0]?.currency || transactions[0]?.currency || 'NGN';
+
   const searchTotals = useMemo(() => {
     if (!search.trim()) return null;
     const summary = computeRecipientBreakdown(filtered, search);
-    const currency = filtered[0]?.currency || transactions[0]?.currency || 'USD';
+    const currency = filtered[0]?.currency || transactions[0]?.currency || 'NGN';
     return { ...summary, currency };
   }, [filtered, search, transactions]);
 
@@ -178,12 +204,50 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
     }
   };
 
+  const isFilteredView =
+    filtered.length !== transactions.length ||
+    Boolean(
+      search.trim() ||
+        typeFilter !== 'all' ||
+        sourceFilter !== 'all' ||
+        taxFilter !== 'all' ||
+        categoryFilter !== 'All' ||
+        flaggedOnly ||
+        receiptsOnly ||
+        selfTransferFilter !== 'all' ||
+        highlightedIds
+    );
+
+  const handleExportCsv = () => {
+    if (filtered.length === 0) return;
+    const suffixParts: string[] = [];
+    if (selectedYear && selectedYear !== 'all') suffixParts.push(selectedYear);
+    if (isFilteredView) suffixParts.push('filtered');
+    exportTransactionsToCsv(filtered, {
+      filenameSuffix: suffixParts.length > 0 ? suffixParts.join('-') : undefined,
+    });
+    setJustExportedCsv(true);
+    window.setTimeout(() => setJustExportedCsv(false), 2000);
+  };
+
+  const handleResetFilters = () => {
+    setSearch('');
+    setTypeFilter('all');
+    setSourceFilter('all');
+    setTaxFilter('all');
+    setCategoryFilter('All');
+    setFlaggedOnly(false);
+    setReceiptsOnly(false);
+    setSelfTransferFilter('all');
+    if (highlightedIds) onClearHighlightedIds();
+  };
+
   return (
     <div className="flex flex-col gap-4">
       {/* Toolbar */}
       <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="relative min-w-[220px] flex-1">
+          <div className="relative w-full sm:min-w-[220px] sm:flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input
               type="text"
@@ -299,24 +363,140 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
               Flagged Only
             </button>
 
+            <select
+              aria-label="Filter self-transfers"
+              value={selfTransferFilter}
+              onChange={(e) =>
+                setSelfTransferFilter(
+                  e.target.value as 'all' | 'exclude' | 'only'
+                )
+              }
+              className="h-9 rounded-xl border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              <option value="all">Include Self-Transfers</option>
+              <option value="exclude">Hide Self-Transfers</option>
+              <option value="only">Self-Transfers Only</option>
+            </select>
+
             <button
               type="button"
-              onClick={() => exportTransactionsToCsv(filtered)}
+              onClick={handleExportCsv}
               disabled={filtered.length === 0}
+              title={
+                isFilteredView
+                  ? `Download ${filtered.length} filtered transactions as CSV`
+                  : `Download all ${filtered.length} transactions as CSV`
+              }
               className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500 whitespace-nowrap shrink-0"
             >
-              <Download className="h-3.5 w-3.5" />
-              Export CSV
+              {justExportedCsv ? (
+                <Check className="h-3.5 w-3.5" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {justExportedCsv
+                  ? `Exported ${filtered.length} CSV`
+                  : isFilteredView
+                  ? `Export Filtered CSV (${filtered.length})`
+                  : `Export CSV (${filtered.length})`}
+              </span>
             </button>
+          </div>
+        </div>
+
+        {/* Tax & Business Scope Filter + Bulk Tagging Row */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400">
+              <Briefcase className="h-3.5 w-3.5" />
+              Tax & Scope:
+            </span>
+            <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
+              {(
+                [
+                  { id: 'all', label: 'All Scope' },
+                  { id: 'personal', label: 'Personal' },
+                  { id: 'business', label: 'Business' },
+                  { id: 'tax_deductible', label: 'Tax Deductible' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTaxFilter(item.id)}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    taxFilter === item.id
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            {(taxSummary.businessCount > 0 || taxSummary.taxDeductibleCount > 0) && (
+              <span className={`font-mono tabular-nums text-slate-600 dark:text-slate-300 ${blur}`}>
+                Business & Deductible Spend:{' '}
+                <strong className="text-slate-900 dark:text-white">
+                  {formatCurrency(
+                    taxSummary.totalDeductibleAndBusinessOutflows,
+                    primaryCurrency
+                  )}
+                </strong>
+              </span>
+            )}
+
+            {filtered.length > 0 && (
+              <select
+                aria-label="Bulk tag visible transactions"
+                defaultValue=""
+                onChange={(e) => {
+                  const val = e.target.value as TaxTag | '';
+                  if (!val) return;
+                  onBulkUpdateTaxTag(
+                    filtered.map((t) => t.id),
+                    val
+                  );
+                  e.target.value = '';
+                }}
+                className="h-8 rounded-xl border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                <option value="">Bulk tag {filtered.length} visible...</option>
+                <option value="personal">Mark visible as Personal</option>
+                <option value="business">Mark visible as Business</option>
+                <option value="tax_deductible">Mark visible as Tax Deductible</option>
+              </select>
+            )}
           </div>
         </div>
 
         {searchTotals && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-200">
             <span>
-              Found <strong className="font-mono tabular-nums">{filtered.length}</strong>{' '}
-              entr{filtered.length === 1 ? 'y' : 'ies'} matching &ldquo;{searchTotals.query}&rdquo;
+              Sent{' '}
+              <strong className="font-mono tabular-nums text-slate-900 dark:text-white">
+                {searchTotals.sentCount} {searchTotals.sentCount === 1 ? 'time' : 'times'}
+              </strong>{' '}
+              to &ldquo;{searchTotals.query}&rdquo;
               {selectedYear !== 'all' ? ` in ${selectedYear}` : ''}
+              {searchTotals.identicalTransferCount > 0 && (
+                <span className="text-blue-700 dark:text-blue-400">
+                  {' '}
+                  (includes {searchTotals.identicalTransferCount} identical-amount transfer
+                  {searchTotals.identicalTransferCount === 1 ? '' : 's'})
+                </span>
+              )}
+              {searchTotals.receivedCount > 0 && (
+                <span className="text-slate-500 dark:text-slate-400">
+                  {' '}
+                  · {searchTotals.receivedCount} credit
+                  {searchTotals.receivedCount === 1 ? '' : 's'}
+                </span>
+              )}
             </span>
             <div className={`flex flex-wrap items-center gap-4 font-mono tabular-nums ${blur}`}>
               <span>
@@ -356,11 +536,133 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
       {/* Main Grid + Side-by-Side Receipt Detail Pane */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12 items-start">
         <section
-          className={`rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
+          className={`min-w-0 rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 ${
             selectedTx ? 'xl:col-span-8' : 'xl:col-span-12'
           }`}
         >
-          <div className="overflow-x-auto">
+          {/* Mobile Touch Card View */}
+          <div className="divide-y divide-slate-100 md:hidden dark:divide-slate-800">
+            {filtered.length === 0 ? (
+              <div className="px-4 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
+                No transactions match your current filters.
+              </div>
+            ) : (
+              filtered.map((tx) => {
+                const isSelected = tx.id === selectedTxId;
+                const toneClass =
+                  CATEGORY_MONAGRAM_TONES[tx.category] ??
+                  CATEGORY_MONAGRAM_TONES.Other;
+                return (
+                  <div
+                    key={`mob-${tx.id}`}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() =>
+                      setSelectedTxId(isSelected ? null : tx.id)
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedTxId(isSelected ? null : tx.id);
+                      }
+                    }}
+                    className={`flex flex-col gap-2 p-3.5 text-xs transition-colors ${
+                      isSelected
+                        ? 'bg-blue-50/70 dark:bg-blue-950/40'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                        <span
+                          aria-hidden="true"
+                          className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-[11px] font-bold tracking-tight ${toneClass}`}
+                        >
+                          {getMerchantInitials(tx.merchant)}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 font-medium text-slate-900 dark:text-slate-100">
+                            <span className="truncate">{tx.merchant}</span>
+                            {tx.isRecurring && (
+                              <Repeat
+                                className="h-3 w-3 shrink-0 text-slate-400"
+                                aria-label="Recurring"
+                              />
+                            )}
+                            {tx.matchedReceipt && (
+                              <MailCheck
+                                className="h-3.5 w-3.5 shrink-0 text-blue-600 dark:text-blue-400"
+                                aria-label="Email receipt matched"
+                              />
+                            )}
+                          </div>
+                          <p className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            {tx.date} · {tx.category}
+                          </p>
+                        </div>
+                      </div>
+                      <span
+                        className={`shrink-0 font-mono text-sm font-semibold tabular-nums ${blur} ${
+                          tx.type === 'credit'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-slate-900 dark:text-slate-100'
+                        }`}
+                      >
+                        {tx.type === 'credit' ? '+' : '-'}
+                        {formatCurrency(tx.amount, tx.currency)}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pl-10">
+                      <div className="min-w-0 flex-1">
+                        {tx.isSelfTransfer ? (
+                          <span className="font-medium text-blue-700 dark:text-blue-400">
+                            Self-Transfer
+                          </span>
+                        ) : tx.flagReason ? (
+                          <span className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-400">
+                            <AlertTriangle className="h-3 w-3 shrink-0" />
+                            <span className="truncate">{tx.flagReason}</span>
+                          </span>
+                        ) : (
+                          <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+                            {tx.matchedReceipt ? tx.matchedReceipt.subject : tx.description}
+                          </span>
+                        )}
+                      </div>
+
+                      <div
+                        className="shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <select
+                          aria-label={`Tax scope for ${tx.merchant}`}
+                          value={tx.taxTag ?? 'personal'}
+                          onChange={(e) =>
+                            onUpdateTaxTag(tx.id, e.target.value as TaxTag)
+                          }
+                          className={`h-7 rounded-lg border px-2 text-[11px] font-medium focus:border-blue-600 focus:outline-none ${
+                            tx.taxTag === 'business'
+                              ? 'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-300'
+                              : tx.taxTag === 'tax_deductible'
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                              : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                          }`}
+                        >
+                          <option value="personal">Personal</option>
+                          <option value="business">Business</option>
+                          <option value="tax_deductible">Tax Deductible</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Tablet & Desktop Data Table */}
+          <div className="hidden overflow-x-auto md:block">
             <table className="w-full min-w-[740px] border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
@@ -376,6 +678,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
                   </th>
                   <th className="py-2.5 px-3 font-medium">Merchant & Context</th>
                   <th className="py-2.5 px-3 font-medium">Category</th>
+                  <th className="py-2.5 px-3 font-medium">Scope</th>
                   <th className="py-2.5 px-3 font-medium">Source</th>
                   <th className="py-2.5 px-3 font-medium">Status</th>
                   <th className="py-2.5 pl-3 pr-4 text-right font-medium">
@@ -394,7 +697,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
                 {filtered.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={6}
+                      colSpan={7}
                       className="px-4 py-12 text-center text-sm text-slate-500 dark:text-slate-400"
                     >
                       No transactions match your current filters.
@@ -456,11 +759,38 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
                         <td className="py-3 px-3 text-slate-700 dark:text-slate-300 whitespace-nowrap">
                           {tx.category}
                         </td>
+                        <td
+                          className="py-3 px-3 whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <select
+                            aria-label={`Tax scope for ${tx.merchant}`}
+                            value={tx.taxTag ?? 'personal'}
+                            onChange={(e) =>
+                              onUpdateTaxTag(tx.id, e.target.value as TaxTag)
+                            }
+                            className={`h-7 rounded-lg border px-2 text-[11px] font-medium focus:border-blue-600 focus:outline-none ${
+                              tx.taxTag === 'business'
+                                ? 'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-300'
+                                : tx.taxTag === 'tax_deductible'
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                            }`}
+                          >
+                            <option value="personal">Personal</option>
+                            <option value="business">Business</option>
+                            <option value="tax_deductible">Tax Deductible</option>
+                          </select>
+                        </td>
                         <td className="py-3 px-3 text-slate-500 dark:text-slate-400 uppercase whitespace-nowrap">
                           {tx.source}
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap">
-                          {tx.flagReason ? (
+                          {tx.isSelfTransfer ? (
+                            <span className="inline-flex items-center gap-1 font-medium text-blue-700 dark:text-blue-400">
+                              Self-Transfer
+                            </span>
+                          ) : tx.flagReason ? (
                             <span className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-400">
                               <AlertTriangle className="h-3 w-3 shrink-0" />
                               <span className="truncate max-w-[150px]">
@@ -492,15 +822,40 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
               </tbody>
             </table>
           </div>
-          <div className="flex items-center justify-between border-t border-slate-100 px-4 py-2.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400 font-mono tabular-nums">
-            <span>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-4 py-2.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            <span className="font-mono tabular-nums">
               Showing {filtered.length} of {transactions.length} transactions
             </span>
+            <div className="flex items-center gap-3">
+              {isFilteredView && (
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="font-medium text-slate-600 hover:text-slate-900 hover:underline dark:text-slate-400 dark:hover:text-slate-100 whitespace-nowrap"
+                >
+                  Reset Filters
+                </button>
+              )}
+              {filtered.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleExportCsv}
+                  className="inline-flex items-center gap-1.5 font-medium text-blue-700 hover:underline dark:text-blue-400 whitespace-nowrap"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>
+                    {isFilteredView
+                      ? `Download Filtered CSV (${filtered.length})`
+                      : `Download CSV (${filtered.length})`}
+                  </span>
+                </button>
+              )}
+            </div>
           </div>
         </section>
 
         {selectedTx && (
-          <aside className="rounded-2xl border border-slate-200 bg-white p-5 xl:col-span-4 dark:border-slate-800 dark:bg-slate-900">
+          <aside className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 xl:col-span-4 dark:border-slate-800 dark:bg-slate-900">
             <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3 dark:border-slate-800">
               <div className="flex items-center gap-2.5">
                 <span
@@ -611,6 +966,39 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
                   ))}
                 </select>
               </div>
+
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor="tx-tax-select"
+                  className="text-slate-500 dark:text-slate-400"
+                >
+                  Tax / Business Scope
+                </label>
+                <select
+                  id="tx-tax-select"
+                  value={selectedTx.taxTag ?? 'personal'}
+                  onChange={(e) =>
+                    onUpdateTaxTag(selectedTx.id, e.target.value as TaxTag)
+                  }
+                  className="h-9 rounded-xl border border-slate-200 bg-white px-2.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                >
+                  <option value="personal">Personal</option>
+                  <option value="business">Business</option>
+                  <option value="tax_deductible">Tax Deductible</option>
+                </select>
+              </div>
+
+              <label className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5 text-xs dark:border-slate-700 dark:bg-slate-800/50">
+                <span className="text-slate-700 dark:text-slate-200">
+                  Internal / Self-Transfer (exclude from totals)
+                </span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(selectedTx.isSelfTransfer)}
+                  onChange={() => onToggleSelfTransfer(selectedTx.id)}
+                  className="h-4 w-4 accent-blue-600"
+                />
+              </label>
 
               <div className="flex flex-col gap-1 border-t border-slate-100 pt-3 dark:border-slate-800">
                 <span className="text-slate-500 dark:text-slate-400">Source File</span>

@@ -12,6 +12,17 @@ export type TransactionCategory =
 
 export type ReviewStatus = 'pending' | 'legit' | 'disputed' | 'cancel_sub';
 
+export type TaxTag = 'personal' | 'business' | 'tax_deductible';
+
+export interface BudgetPreferences {
+  paydayDay: number;
+  warningThresholdPct?: number;
+  categoryCaps: Partial<Record<TransactionCategory, number>>;
+  mutedAlertCategories?: TransactionCategory[];
+  savingsGoalTarget?: number;
+  savingsGoalMonths?: number;
+}
+
 export interface MatchedEmailReceipt {
   subject: string;
   from: string;
@@ -33,6 +44,8 @@ export interface AuditTransaction {
   sourceRef: string;
   flagReason?: string | null;
   isRecurring?: boolean;
+  isSelfTransfer?: boolean;
+  taxTag?: TaxTag;
   matchedReceipt?: MatchedEmailReceipt | null;
 }
 

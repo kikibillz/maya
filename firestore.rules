@@ -1,0 +1,247 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email == 'odunayoopamiju@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 8 &&
+        id.size() <= 64 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDayKey(dayKey) {
+      return dayKey is string &&
+        dayKey.size() == 10 &&
+        dayKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidVisitorPayload(data, visitorId) {
+      return data.keys().hasAll([
+          'visitorId',
+          'firstSeenAt',
+          'lastSeenAt',
+          'visitCount',
+          'pageViews',
+          'auditCount',
+          'deviceType',
+          'browserFamily',
+          'hostOrigin',
+          'lastPath'
+        ]) &&
+        data.keys().hasOnly([
+          'visitorId',
+          'firstSeenAt',
+          'lastSeenAt',
+          'visitCount',
+          'pageViews',
+          'auditCount',
+          'deviceType',
+          'browserFamily',
+          'hostOrigin',
+          'lastPath'
+        ]) &&
+        data.visitorId is string &&
+        data.visitorId == visitorId &&
+        data.visitorId.size() >= 8 &&
+        data.visitorId.size() <= 64 &&
+        data.firstSeenAt is timestamp &&
+        data.lastSeenAt is timestamp &&
+        data.visitCount is int &&
+        data.visitCount >= 1 &&
+        data.visitCount <= 1000000 &&
+        data.pageViews is int &&
+        data.pageViews >= 1 &&
+        data.pageViews <= 10000000 &&
+        data.auditCount is int &&
+        data.auditCount >= 0 &&
+        data.auditCount <= 1000000 &&
+        data.deviceType in ['mobile', 'tablet', 'desktop'] &&
+        data.browserFamily is string &&
+        data.browserFamily.size() >= 1 &&
+        data.browserFamily.size() <= 32 &&
+        data.hostOrigin is string &&
+        data.hostOrigin.size() >= 1 &&
+        data.hostOrigin.size() <= 120 &&
+        data.lastPath is string &&
+        data.lastPath.size() >= 1 &&
+        data.lastPath.size() <= 40;
+    }
+
+    function isValidDailyStatsPayload(data, dayKey) {
+      return data.keys().hasAll([
+          'dayKey',
+          'uniqueNewVisitors',
+          'sessions',
+          'pageViews',
+          'statementAudits',
+          'analystQueries',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'dayKey',
+          'uniqueNewVisitors',
+          'sessions',
+          'pageViews',
+          'statementAudits',
+          'analystQueries',
+          'updatedAt'
+        ]) &&
+        data.dayKey is string &&
+        data.dayKey == dayKey &&
+        data.dayKey.size() == 10 &&
+        data.uniqueNewVisitors is int &&
+        data.uniqueNewVisitors >= 0 &&
+        data.uniqueNewVisitors <= 10000000 &&
+        data.sessions is int &&
+        data.sessions >= 0 &&
+        data.sessions <= 10000000 &&
+        data.pageViews is int &&
+        data.pageViews >= 0 &&
+        data.pageViews <= 100000000 &&
+        data.statementAudits is int &&
+        data.statementAudits >= 0 &&
+        data.statementAudits <= 10000000 &&
+        data.analystQueries is int &&
+        data.analystQueries >= 0 &&
+        data.analystQueries <= 10000000 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSiteEventPayload(data) {
+      return data.keys().hasAll([
+          'visitorId',
+          'eventType',
+          'tab',
+          'deviceType',
+          'hostOrigin',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'visitorId',
+          'eventType',
+          'tab',
+          'deviceType',
+          'hostOrigin',
+          'createdAt'
+        ]) &&
+        data.visitorId is string &&
+        data.visitorId.size() >= 8 &&
+        data.visitorId.size() <= 64 &&
+        data.visitorId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.eventType in [
+          'session_start',
+          'page_view',
+          'statement_audit',
+          'sample_loaded',
+          'analyst_ask',
+          'wrapped_opened',
+          'backup_exported'
+        ] &&
+        data.tab is string &&
+        data.tab.size() >= 1 &&
+        data.tab.size() <= 40 &&
+        data.deviceType in ['mobile', 'tablet', 'desktop'] &&
+        data.hostOrigin is string &&
+        data.hostOrigin.size() >= 1 &&
+        data.hostOrigin.size() <= 120 &&
+        data.createdAt is timestamp;
+    }
+
+    match /site_visitors/{visitorId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(visitorId) &&
+        isValidVisitorPayload(incoming(), visitorId) &&
+        incoming().firstSeenAt == request.time &&
+        incoming().lastSeenAt == request.time &&
+        incoming().visitCount == 1 &&
+        incoming().pageViews == 1 &&
+        incoming().auditCount == 0;
+      allow update: if isValidId(visitorId) &&
+        isValidVisitorPayload(incoming(), visitorId) && (
+          isAdmin() || (
+            incoming().visitorId == existing().visitorId &&
+            incoming().firstSeenAt == existing().firstSeenAt &&
+            incoming().lastSeenAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastSeenAt',
+              'visitCount',
+              'pageViews',
+              'auditCount',
+              'deviceType',
+              'browserFamily',
+              'hostOrigin',
+              'lastPath'
+            ]) &&
+            (incoming().visitCount == existing().visitCount || incoming().visitCount == existing().visitCount + 1) &&
+            (incoming().pageViews == existing().pageViews || incoming().pageViews == existing().pageViews + 1) &&
+            (incoming().auditCount == existing().auditCount || incoming().auditCount == existing().auditCount + 1)
+          )
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /site_daily_stats/{dayKey} {
+      allow get, list: if isAdmin();
+      allow create: if isValidDayKey(dayKey) &&
+        isValidDailyStatsPayload(incoming(), dayKey) &&
+        incoming().updatedAt == request.time &&
+        incoming().uniqueNewVisitors <= 1 &&
+        incoming().sessions <= 1 &&
+        incoming().pageViews <= 1 &&
+        incoming().statementAudits <= 1 &&
+        incoming().analystQueries <= 1;
+      allow update: if isValidDayKey(dayKey) &&
+        isValidDailyStatsPayload(incoming(), dayKey) && (
+          isAdmin() || (
+            incoming().dayKey == existing().dayKey &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'uniqueNewVisitors',
+              'sessions',
+              'pageViews',
+              'statementAudits',
+              'analystQueries',
+              'updatedAt'
+            ]) &&
+            (incoming().uniqueNewVisitors == existing().uniqueNewVisitors || incoming().uniqueNewVisitors == existing().uniqueNewVisitors + 1) &&
+            (incoming().sessions == existing().sessions || incoming().sessions == existing().sessions + 1) &&
+            (incoming().pageViews == existing().pageViews || incoming().pageViews == existing().pageViews + 1) &&
+            (incoming().statementAudits == existing().statementAudits || incoming().statementAudits == existing().statementAudits + 1) &&
+            (incoming().analystQueries == existing().analystQueries || incoming().analystQueries == existing().analystQueries + 1)
+          )
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /site_events/{eventId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(eventId) &&
+        isValidSiteEventPayload(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+  }
+}

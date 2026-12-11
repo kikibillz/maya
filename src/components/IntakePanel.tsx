@@ -3,139 +3,92 @@ import {
   FileText,
   Mail,
   Upload,
-  Search,
   CheckCircle2,
   AlertCircle,
   Loader2,
-  Paperclip,
   ShieldCheck,
   Play,
-  ClipboardPaste,
   Sparkles,
-  Calendar,
+  Smartphone,
 } from 'lucide-react';
-import type { AuthUserInfo } from '../lib/firebaseAuth';
-import type { GmailDiscoveredAttachment } from '../types/audit';
-import { GoogleSignInButton } from './GoogleSignInButton';
 import { EditorialAsset, GENERATED_ASSETS } from './EditorialAsset';
 import { BitmojiAvatar, type BitmojiPersonaId } from './BitmojiCoach';
 
 interface IntakePanelProps {
-  user: AuthUserInfo | null;
-  hasGmailToken: boolean;
-  isSigningIn: boolean;
-  popupBlocked: boolean;
   coachPersona?: BitmojiPersonaId;
-  onGoogleSignIn: () => void;
-  onDirectGoogleSignIn: () => void;
   onUploadFiles: (files: FileList | File[]) => Promise<void>;
   onAuditEmailText: (emailText: string) => Promise<void>;
   isUploadingStatement: boolean;
   uploadProgressLabel: string | null;
-  onScanGmail: (
-    query: string,
-    maxResults: number,
-    year: string,
-    autoAuditPdfs: boolean
-  ) => Promise<void>;
-  isScanningGmail: boolean;
-  gmailScanSummary: string | null;
-  discoveredAttachments: GmailDiscoveredAttachment[];
-  onAuditAttachment: (att: GmailDiscoveredAttachment) => Promise<void>;
-  onAuditAllAttachments: () => Promise<void>;
-  auditingAttachmentId: string | null;
   onLoadSampleAudit?: () => void;
   showSampleBanner?: boolean;
   errorMessage: string | null;
 }
 
-const GMAIL_PRESETS = [
-  {
-    label: 'All Statements & Alerts',
-    query:
-      '(bank OR statement OR estatement OR transaction OR debit OR credit OR alert OR receipt OR transfer OR zelle OR venmo)',
-  },
-  {
-    label: 'PDF Statements & Invoices',
-    query: 'has:attachment filename:pdf (statement OR bank OR estatement OR invoice OR receipt)',
-  },
-  {
-    label: 'Transfers & People Paid',
-    query: '(zelle OR venmo OR paypal OR wire OR transfer OR "sent you" OR "you sent")',
-  },
-  {
-    label: 'Subscriptions & Billing',
-    query: '(subscription OR renewal OR billing OR invoice OR payment processed)',
-  },
-];
-
-const GMAIL_YEAR_OPTIONS = ['all', '2026', '2025', '2024', '2023', '2022'];
-
 const PIPELINE_STEPS = [
-  'Combing emails & discovering statement PDFs',
-  'Matching Gmail receipts & normalizing recipients',
+  'Reading statement pages & email alerts',
+  'Matching receipts & counting every transfer',
   'Auditing duplicates, fees & subscription hikes',
 ];
 
-const SAMPLE_BANK_EMAIL_SNIPPET = `From: alerts@chase.com
-Subject: Your $14.99 debit card transaction at NETFLIX.COM
+const SAMPLE_BANK_EMAIL_SNIPPET = `From: gens@gtbank.com
+Subject: Debit Alert: ₦12,500.00 card purchase at ART CAFE LAGOS
 Date: Nov 18, 2026
-You made a debit card purchase of $14.99 at NETFLIX.COM on Nov 18, 2026.
+You made a debit card purchase of ₦12,500.00 at ART CAFE VICTORIA ISLAND on Nov 18, 2026.
 
 ---
 
-From: no-reply@alertsp.chase.com
-Subject: You sent $350.00 to Sarah Jenkins via Zelle
+From: gens@gtbank.com
+Subject: Debit Alert: Transfer of ₦150,000.00 to Sarah Adeyemi via NIP
 Date: Nov 8, 2026
-You sent $350.00 to Sarah Jenkins (Confirmation #J920144). Memo: Shared utilities & dinner split.
+You sent ₦150,000.00 to Sarah Adeyemi (Ref #J920144). Memo: Shared utilities & dinner split.
 
 ---
 
-From: alerts@chase.com
-Subject: Monthly Service Fee Notice ($12.00)
+From: gens@gtbank.com
+Subject: Debit Alert: Transfer of ₦150,000.00 to Sarah Adeyemi via NIP
+Date: Oct 12, 2026
+You sent ₦150,000.00 to Sarah Adeyemi (Ref #J884120). Memo: October utilities split.
+
+---
+
+From: alerts@gtbank.com
+Subject: Account Maintenance & Stamp Duty Fee Notice (₦4,500.00)
 Date: Nov 29, 2026
-A Monthly Maintenance Fee of $12.00 was posted to Checking •••• 4821.`;
+A monthly maintenance & stamp duty fee of ₦4,500.00 was posted to Current •••• 4821.`;
+
+const SAMPLE_SMS_WHATSAPP_SNIPPET = `Acct: XXX4821 Amt: NGN18,500.00 DR Desc: NIP TRF TO CHIDI OKAFOR / OPAY REF:992817 Date: 2026-11-24 Bal: NGN412,300.00
+
+---
+
+[OPay Alert] You sent ₦15,000.00 to Tunde Bakare (PalmPay) on 2026-11-22 14:20. Ref: OP241122019. Fee: ₦0.00.
+
+---
+
+[Kuda Bank] Debit of ₦6,400.00 at CHICKEN REPUBLIC LEKKI via POS on 2026-11-21.
+
+---
+
+Acct: XXX4821 Amt: NGN50.00 DR Desc: ELECTRONIC MONEY TRANSFER LEVY (EMTL) Date: 2026-11-21 Bal: NGN446,700.00`;
 
 export const IntakePanel: React.FC<IntakePanelProps> = ({
-  user,
-  hasGmailToken,
-  isSigningIn,
-  popupBlocked,
   coachPersona = 'maya',
-  onGoogleSignIn,
-  onDirectGoogleSignIn,
   onUploadFiles,
   onAuditEmailText,
   isUploadingStatement,
   uploadProgressLabel,
-  onScanGmail,
-  isScanningGmail,
-  gmailScanSummary,
-  discoveredAttachments,
-  onAuditAttachment,
-  onAuditAllAttachments,
-  auditingAttachmentId,
   onLoadSampleAudit,
   showSampleBanner = false,
   errorMessage,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
-  const [gmailQuery, setGmailQuery] = useState(GMAIL_PRESETS[0].query);
-  const [gmailYear, setGmailYear] = useState<string>('all');
-  const [maxResults, setMaxResults] = useState<number>(50);
-  const [autoAuditPdfs, setAutoAuditPdfs] = useState<boolean>(true);
   const [pipelineStep, setPipelineStep] = useState(0);
-  const [showPasteEmail, setShowPasteEmail] = useState(false);
   const [pastedEmailText, setPastedEmailText] = useState('');
-
-  const isProcessing =
-    isUploadingStatement || isScanningGmail || Boolean(auditingAttachmentId);
-
-  const unauditedCount = discoveredAttachments.filter((a) => !a.audited).length;
+  const [emailAuditSuccess, setEmailAuditSuccess] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!isProcessing) {
+    if (!isUploadingStatement) {
       setPipelineStep(0);
       return;
     }
@@ -143,7 +96,7 @@ export const IntakePanel: React.FC<IntakePanelProps> = ({
       setPipelineStep((prev) => (prev < 2 ? prev + 1 : prev));
     }, 1700);
     return () => window.clearInterval(timer);
-  }, [isProcessing]);
+  }, [isUploadingStatement]);
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -158,6 +111,16 @@ export const IntakePanel: React.FC<IntakePanelProps> = ({
       void onUploadFiles(e.target.files);
       e.target.value = '';
     }
+  };
+
+  const handleSubmitEmailText = async () => {
+    if (!pastedEmailText.trim() || isUploadingStatement) return;
+    setEmailAuditSuccess(null);
+    await onAuditEmailText(pastedEmailText);
+    setPastedEmailText('');
+    setEmailAuditSuccess(
+      'Emails / SMS / WhatsApp alerts audited and merged into your browser session.'
+    );
   };
 
   return (
@@ -187,7 +150,7 @@ export const IntakePanel: React.FC<IntakePanelProps> = ({
                 Want to preview the experience before uploading your own statements?
               </p>
               <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                Load a 2025–2026 multi-statement sample with matched Gmail receipts, peer transfers, duplicate charges, and hidden fees.
+                Load a 2025–2026 multi-statement sample with matched email receipts, repeated peer transfers, duplicate charges, and hidden fees.
               </p>
             </div>
           </div>
@@ -203,7 +166,7 @@ export const IntakePanel: React.FC<IntakePanelProps> = ({
       )}
 
       {/* Live Step-by-Step Audit Pipeline */}
-      {isProcessing && (
+      {isUploadingStatement && (
         <section
           aria-live="polite"
           className="rounded-2xl border border-blue-200 bg-blue-50/60 p-5 dark:border-blue-900/60 dark:bg-blue-950/30"
@@ -217,10 +180,7 @@ export const IntakePanel: React.FC<IntakePanelProps> = ({
             <div className="flex items-center gap-2">
               <Loader2 className="h-4 w-4 animate-spin text-blue-700 dark:text-blue-400" />
               <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {uploadProgressLabel ||
-                  (isScanningGmail
-                    ? 'Combing Gmail inbox & statement PDFs...'
-                    : 'Auditing attached PDF bank statement...')}
+                {uploadProgressLabel || 'Auditing uploaded statement...'}
               </p>
             </div>
           </div>
@@ -256,7 +216,7 @@ export const IntakePanel: React.FC<IntakePanelProps> = ({
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 items-stretch">
         {/* Left: PDF / CSV / EML Statement Upload */}
-        <section className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+        <section className="flex min-w-0 flex-col justify-between rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
           <div className="flex flex-col gap-4">
             <div className="flex items-center gap-3">
               <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
@@ -279,7 +239,7 @@ export const IntakePanel: React.FC<IntakePanelProps> = ({
               }}
               onDragLeave={() => setIsDragging(false)}
               onDrop={handleDrop}
-              className={`flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed px-6 py-12 text-center transition-colors ${
+              className={`flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed px-4 py-8 sm:px-6 sm:py-12 text-center transition-colors ${
                 isDragging
                   ? 'border-blue-600 bg-blue-50/50 dark:border-blue-500 dark:bg-blue-950/30'
                   : 'border-slate-300 bg-slate-50/60 hover:border-slate-400 dark:border-slate-700 dark:bg-slate-800/40 dark:hover:border-slate-600'
@@ -303,10 +263,10 @@ export const IntakePanel: React.FC<IntakePanelProps> = ({
 
               <div className="flex flex-col gap-1">
                 <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                  Drop your bank statement PDFs or email files here
+                  Drop your bank statement PDFs or `.eml` files here
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Select multiple monthly/yearly PDFs at once for a multi-year audit
+                  Select multiple monthly or yearly PDFs at once for a multi-year audit
                 </p>
               </div>
               <button
@@ -330,346 +290,118 @@ export const IntakePanel: React.FC<IntakePanelProps> = ({
           </div>
         </section>
 
-        {/* Right: Gmail Mail Access & All-Statement Combing */}
-        <section className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+        {/* Right: Direct Bank Email & Receipt Paste (No Sign-In Required) */}
+        <section className="flex min-w-0 flex-col justify-between rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
           <div className="flex flex-col gap-4">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
-                  <Mail className="h-4 w-4" />
-                </div>
-                <div>
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                    Comb Gmail Statements & Receipts
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Automatically sweep emailed PDF statements, transfers & alerts across years
-                  </p>
-                </div>
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                <Mail className="h-4 w-4" />
               </div>
-              {user && hasGmailToken && (
-                <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 shrink-0">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Connected</span>
-                </div>
-              )}
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Paste Bank Emails, SMS & WhatsApp Alerts
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Import OPay, PalmPay, Kuda, Moniepoint, or GTBank SMS/WhatsApp & email alerts without signing in
+                </p>
+              </div>
             </div>
 
-            {!hasGmailToken ? (
-              <div className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-800/40">
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 items-center">
-                  <div className="sm:col-span-7 flex flex-col gap-1.5">
-                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      {user
-                        ? `Reconnect Gmail for ${user.email}`
-                        : 'Comb all emailed statements & receipts'}
-                    </p>
-                    <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                      Read-only access sweeps your inbox for attached PDF statements, transfer notices, and receipts—snapping details onto charges like{' '}
-                      <span className="font-mono text-slate-800 dark:text-slate-200">
-                        AMZN MKTP*8K
-                      </span>
-                      .
-                    </p>
-                  </div>
-                  <div className="sm:col-span-5 overflow-hidden rounded-xl border border-slate-200 bg-white aspect-[4/3] dark:border-slate-700 dark:bg-slate-900">
-                    <EditorialAsset
-                      src={GENERATED_ASSETS.gmailReceipts}
-                      alt="Email receipts and bank statement matching illustration"
-                      fallbackVariant="receipts"
-                      fallbackTitle="Receipt Matching"
-                      className="h-full w-full object-cover"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <GoogleSignInButton
-                    onClick={onGoogleSignIn}
-                    disabled={isSigningIn}
-                    label={isSigningIn ? 'Connecting...' : 'Sign in with Google'}
-                  />
-                  <button
-                    type="button"
-                    onClick={onDirectGoogleSignIn}
-                    disabled={isSigningIn}
-                    className={`inline-flex h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-colors disabled:opacity-60 whitespace-nowrap shrink-0 ${
-                      popupBlocked
-                        ? 'bg-blue-700 text-white hover:bg-blue-800'
-                        : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
-                    }`}
-                  >
-                    Direct Google Sign-In
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowPasteEmail((prev) => !prev)}
-                    className="inline-flex h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
-                  >
-                    <ClipboardPaste className="h-3.5 w-3.5" />
-                    {showPasteEmail ? 'Hide Email Paste' : 'Paste Email Text'}
-                  </button>
-                </div>
-
-                {popupBlocked && (
-                  <div className="rounded-xl border border-amber-200 bg-amber-50/90 px-3.5 py-2.5 text-[11px] leading-relaxed text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
-                    Your browser blocked the sign-in popup window. Click the popup-blocked icon in your browser address bar to allow popups, try <strong>Direct Google Sign-In</strong>, or paste bank alert emails directly below.
-                  </div>
-                )}
-
-                {showPasteEmail && (
-                  <div className="flex w-full flex-col gap-2.5 border-t border-slate-200 pt-3 dark:border-slate-700">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                        Paste bank alert emails or order receipts
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setPastedEmailText(SAMPLE_BANK_EMAIL_SNIPPET)}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:underline dark:text-blue-400"
-                      >
-                        <Sparkles className="h-3 w-3" />
-                        Insert sample alerts
-                      </button>
-                    </div>
-                    <textarea
-                      rows={4}
-                      value={pastedEmailText}
-                      onChange={(e) => setPastedEmailText(e.target.value)}
-                      placeholder="Paste one or more bank alert emails, card notifications, or order receipts here..."
-                      className="w-full rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                    />
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        disabled={!pastedEmailText.trim() || isUploadingStatement}
-                        onClick={async () => {
-                          await onAuditEmailText(pastedEmailText);
-                          setPastedEmailText('');
-                          setShowPasteEmail(false);
-                        }}
-                        className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500 whitespace-nowrap shrink-0"
-                      >
-                        Audit Pasted Emails
-                      </button>
-                    </div>
-                  </div>
-                )}
+            <div className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-12 items-center dark:border-slate-800 dark:bg-slate-800/40">
+              <div className="sm:col-span-7 flex flex-col gap-1">
+                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  Merge bank PDFs with wallet & SMS alerts
+                </p>
+                <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                  Paste bulk SMS debit alerts, WhatsApp transfer receipts, or email notices so OPay/PalmPay/Kuda wallet spend merges cleanly with your bank statements.
+                </p>
               </div>
-            ) : (
-              <div className="flex flex-col gap-3">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {GMAIL_PRESETS.map((preset) => (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      onClick={() => setGmailQuery(preset.query)}
-                      className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                        gmailQuery === preset.query
-                          ? 'border-slate-900 bg-slate-900 text-white dark:border-blue-500 dark:bg-blue-600'
-                          : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:text-white'
-                      }`}
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
+              <div className="sm:col-span-5 overflow-hidden rounded-xl border border-slate-200 bg-white aspect-[4/3] dark:border-slate-700 dark:bg-slate-900">
+                <EditorialAsset
+                  src={GENERATED_ASSETS.gmailReceipts}
+                  alt="Email receipts and bank statement matching illustration"
+                  fallbackVariant="receipts"
+                  fallbackTitle="Receipt & SMS Matching"
+                  className="h-full w-full object-cover"
+                />
+              </div>
+            </div>
 
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <div className="relative flex-1">
-                    <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                    <input
-                      type="text"
-                      value={gmailQuery}
-                      onChange={(e) => setGmailQuery(e.target.value)}
-                      placeholder="Gmail search filter..."
-                      aria-label="Gmail search query"
-                      className="h-10 w-full rounded-xl border border-slate-200 bg-white pl-8 pr-3 text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative flex items-center">
-                    <Calendar className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400" />
-                    <select
-                      value={gmailYear}
-                      onChange={(e) => setGmailYear(e.target.value)}
-                      aria-label="Select year to comb in Gmail"
-                      className="h-10 rounded-xl border border-slate-200 bg-white pl-8 pr-3 text-xs text-slate-700 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                    >
-                      {GMAIL_YEAR_OPTIONS.map((yr) => (
-                        <option key={yr} value={yr}>
-                          {yr === 'all' ? 'All Years' : `Year ${yr}`}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <select
-                    value={maxResults}
-                    onChange={(e) => setMaxResults(Number(e.target.value))}
-                    aria-label="Emails to scan"
-                    className="h-10 rounded-xl border border-slate-200 bg-white px-3 text-xs text-slate-700 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                  >
-                    <option value={25}>25 emails</option>
-                    <option value={50}>50 emails</option>
-                    <option value={100}>100 emails</option>
-                    <option value={150}>All matching (up to 150)</option>
-                  </select>
-
+            <div className="flex flex-col gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="paste-bank-emails"
+                  className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Paste bank emails, SMS alerts, or WhatsApp receipts
+                </label>
+                <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    onClick={() =>
-                      void onScanGmail(gmailQuery, maxResults, gmailYear, autoAuditPdfs)
-                    }
-                    disabled={isScanningGmail || Boolean(auditingAttachmentId)}
-                    className="ml-auto inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-blue-700 px-4 text-xs font-medium text-white transition-colors hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+                    onClick={() => setPastedEmailText(SAMPLE_SMS_WHATSAPP_SNIPPET)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:underline dark:text-emerald-400"
                   >
-                    {isScanningGmail || auditingAttachmentId ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        Combing...
-                      </>
-                    ) : (
-                      <>
-                        <Mail className="h-3.5 w-3.5" />
-                        Comb Inbox & Statements
-                      </>
-                    )}
+                    <Smartphone className="h-3 w-3" />
+                    Sample OPay / SMS
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPastedEmailText(SAMPLE_BANK_EMAIL_SNIPPET)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline dark:text-blue-400"
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    Sample Emails
                   </button>
                 </div>
+              </div>
+              <textarea
+                id="paste-bank-emails"
+                rows={4}
+                value={pastedEmailText}
+                onChange={(e) => setPastedEmailText(e.target.value)}
+                placeholder="Paste GTBank/Zenith/Access SMS alerts, OPay/PalmPay/Kuda transfer confirmations, WhatsApp receipts, or emails here..."
+                className="w-full rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Tip: Separate multiple alerts with --- or line breaks
+                </span>
+                <button
+                  type="button"
+                  disabled={!pastedEmailText.trim() || isUploadingStatement}
+                  onClick={() => void handleSubmitEmailText()}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-slate-900 px-4 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500 whitespace-nowrap shrink-0"
+                >
+                  {isUploadingStatement ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Auditing...
+                    </>
+                  ) : (
+                    'Audit Pasted Alerts'
+                  )}
+                </button>
+              </div>
+            </div>
 
-                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
-                  <input
-                    type="checkbox"
-                    checked={autoAuditPdfs}
-                    onChange={(e) => setAutoAuditPdfs(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
-                  />
-                  <span>
-                    Automatically audit all discovered PDF statement attachments after scanning
-                  </span>
-                </label>
-
-                {gmailScanSummary && (
-                  <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    <span>{gmailScanSummary}</span>
-                  </div>
-                )}
+            {emailAuditSuccess && (
+              <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span>{emailAuditSuccess}</span>
               </div>
             )}
           </div>
 
           <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-            <span>Read-only Gmail access</span>
+            <span>No sign-in required</span>
             <span aria-hidden="true">·</span>
-            <span>Token held in memory only</span>
+            <span>Saved temporarily in this browser</span>
             <span aria-hidden="true">·</span>
-            <span>Zero data stored on sign-out</span>
+            <span>Survives page refresh</span>
           </div>
         </section>
       </div>
-
-      {/* Discovered PDF Attachments from Gmail */}
-      {discoveredAttachments.length > 0 && (
-        <section className="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Statement PDFs Found in Your Inbox
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Audit every emailed bank statement individually or all at once
-              </p>
-            </div>
-            <div className="flex items-center gap-3">
-              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                {discoveredAttachments.length} attachment
-                {discoveredAttachments.length === 1 ? '' : 's'}
-              </span>
-              {unauditedCount > 0 && (
-                <button
-                  type="button"
-                  disabled={Boolean(auditingAttachmentId) || isScanningGmail}
-                  onClick={() => void onAuditAllAttachments()}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-60 dark:bg-blue-600 dark:hover:bg-blue-500 whitespace-nowrap shrink-0"
-                >
-                  {auditingAttachmentId ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      Auditing All...
-                    </>
-                  ) : (
-                    `Audit All Unaudited (${unauditedCount})`
-                  )}
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="divide-y divide-slate-100 border-t border-slate-100 dark:divide-slate-800 dark:border-slate-800">
-            {discoveredAttachments.map((att) => {
-              const key = `${att.messageId}:${att.attachmentId}`;
-              const isAuditing = auditingAttachmentId === key;
-              return (
-                <div
-                  key={key}
-                  className="flex flex-col justify-between gap-3 py-3 sm:flex-row sm:items-center"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                      <span className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
-                        {att.fileName}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                      <span className="truncate max-w-[260px]">{att.subject}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="truncate max-w-[200px]">{att.from}</span>
-                      {att.size > 0 && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">
-                            {Math.max(1, Math.round(att.size / 1024))} KB
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={att.audited || Boolean(auditingAttachmentId)}
-                    onClick={() => void onAuditAttachment(att)}
-                    className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-4 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                      att.audited
-                        ? 'border border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300'
-                        : 'bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-blue-600 dark:hover:bg-blue-500'
-                    }`}
-                  >
-                    {isAuditing ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        Auditing PDF...
-                      </>
-                    ) : att.audited ? (
-                      <>
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        Audited
-                      </>
-                    ) : (
-                      'Audit Statement PDF'
-                    )}
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
     </div>
   );
 };

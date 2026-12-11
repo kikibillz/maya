@@ -1,7 +1,9 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 
@@ -11,6 +13,56 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const PRIMARY_GEMINI_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+
+function getClientIp(req: Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function createIpRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+  label: string;
+}) {
+  const buckets = new Map<string, number[]>();
+
+  const cleanup = setInterval(() => {
+    const cutoff = Date.now() - options.windowMs;
+    for (const [ip, timestamps] of buckets.entries()) {
+      const fresh = timestamps.filter((t) => t > cutoff);
+      if (fresh.length === 0) buckets.delete(ip);
+      else buckets.set(ip, fresh);
+    }
+  }, 5 * 60 * 1000);
+  cleanup.unref();
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = getClientIp(req);
+    const now = Date.now();
+    const cutoff = now - options.windowMs;
+    const recent = (buckets.get(ip) ?? []).filter((t) => t > cutoff);
+
+    if (recent.length >= options.maxRequests) {
+      const oldest = recent[0] ?? now;
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((oldest + options.windowMs - now) / 1000)
+      );
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: `Too many ${options.label} requests from this device. Please wait ${retryAfterSec}s and try again.`,
+      });
+      return;
+    }
+
+    recent.push(now);
+    buckets.set(ip, recent);
+    next();
+  };
+}
 
 const VALID_CATEGORIES = [
   'Income & Payroll',
@@ -242,13 +294,16 @@ function normalizeCategory(raw: string | undefined): ValidCategory {
 }
 
 function normalizeCurrency(raw: string | undefined): string {
-  if (!raw) return 'USD';
+  if (!raw) return 'NGN';
+  if (raw.includes('₦') || raw.toUpperCase().includes('NAIRA') || raw.toUpperCase().includes('NGN')) {
+    return 'NGN';
+  }
   const cleaned = raw.trim().toUpperCase().replace(/[^A-Z]/g, '');
   if (cleaned.length === 3) return cleaned;
-  if (raw.includes('₦') || raw.toUpperCase().includes('NGN')) return 'NGN';
+  if (raw.includes('$')) return 'USD';
   if (raw.includes('£') || raw.toUpperCase().includes('GBP')) return 'GBP';
   if (raw.includes('€') || raw.toUpperCase().includes('EUR')) return 'EUR';
-  return 'USD';
+  return 'NGN';
 }
 
 function buildStatementSchema() {
@@ -269,7 +324,7 @@ function buildStatementSchema() {
       },
       currency: {
         type: Type.STRING,
-        description: '3-letter ISO currency code (e.g., USD, NGN, EUR, GBP).',
+        description: '3-letter ISO currency code (default NGN for Nigerian Naira, or USD, EUR, GBP if explicitly printed).',
       },
       openingBalance: {
         type: Type.NUMBER,
@@ -633,30 +688,37 @@ async function runStatementAudit(params: {
   sourceType: 'pdf_upload' | 'gmail_attachment';
 }) {
   const ai = getGenAIClient();
+  const lowerName = params.fileName.toLowerCase();
   const isEmailFile =
-    params.fileName.toLowerCase().endsWith('.eml') ||
-    params.fileName.toLowerCase().includes('email') ||
+    lowerName.endsWith('.eml') ||
+    lowerName.includes('email') ||
+    lowerName.includes('sms') ||
+    lowerName.includes('alert') ||
     params.mimeType === 'text/plain';
 
   const promptText = isEmailFile
     ? `You are a Forensic Financial Auditor & Cashflow Analyst.
-Analyze the attached bank alert emails, transaction receipts, or text ledger (${params.fileName}) and extract ALL confirmed financial transactions.
+Analyze the attached bank alert emails, Nigerian bank SMS alerts, WhatsApp transfer confirmations, OPay/PalmPay/Kuda/Moniepoint wallet receipts, or text ledger (${params.fileName}) and extract ALL confirmed financial transactions.
 Rules:
-1. Extract every real credit or debit transaction with exact ISO dates (YYYY-MM-DD), original descriptions/subjects, clean normalized merchant names, and positive numeric amounts. Ignore marketing/OTP messages.
-2. Detect currency accurately (e.g., USD, NGN, EUR, GBP, CAD).
-3. Set bankName to the detected institution or "Email Alerts & Receipts", and periodLabel to the date range of extracted transactions.
-4. Classify each transaction into standard categories and mark recurring charges (subscriptions, rent, salaries, utilities) with isRecurring=true.
-5. Flag suspicious items in flagReason: duplicate charges, unexpected bank/FX/overdraft fees, unusually large outflows, or price increases.
-6. Provide clear audit findings referencing exact transaction indices (0-based) in relatedIndices.`
+1. Extract every real credit or debit transaction with exact ISO dates (YYYY-MM-DD), original descriptions/SMS text, clean normalized merchant or recipient person names, and positive numeric amounts. Ignore OTP, login, or marketing messages.
+2. NEVER merge, collapse, or skip repeated or identical transfers—if the user sent the exact same amount to the same person multiple times (even on the same day), output a separate transaction entry for EVERY occurrence.
+3. Recognize Nigerian bank SMS formats (e.g. "Acct: XXX4821 Amt: NGN15,000.00 DR Desc: NIP TRF TO...", GTBank, Zenith, Access, UBA, FirstBank, Fidelity, Stanbic) as well as fintech wallet alerts (OPay, PalmPay, Kuda, Moniepoint, Carbon) and WhatsApp transfer receipts. For peer-to-peer transfers, set merchant to the full recipient/sender person name when present.
+4. Detect currency accurately (default NGN for Nigerian Naira ₦ or Nigerian banks/fintechs, else USD, EUR, GBP, CAD if explicitly shown).
+5. Set bankName to the detected institution or fintech wallet (e.g. "OPay Wallet", "PalmPay", "Kuda Bank", "GTBank Alerts") or "Email & SMS Alerts", and periodLabel to the date range of extracted transactions.
+6. Classify each transaction into standard categories and mark recurring charges (subscriptions, rent, salaries, utilities) with isRecurring=true.
+7. Flag suspicious items in flagReason: duplicate charges, unexpected bank/SMS/EMTL/stamp-duty/FX/overdraft fees, unusually large outflows, or price increases.
+8. Provide clear audit findings referencing exact transaction indices (0-based) in relatedIndices.`
     : `You are a Certified Forensic Financial Auditor & Cashflow Analyst.
 Analyze the attached bank statement (${params.fileName}) thoroughly and extract ALL transactions accurately.
 Rules:
-1. Extract every credit and debit line item with exact ISO dates (YYYY-MM-DD), original descriptions, clean normalized merchant names, and positive numeric amounts.
-2. Detect currency accurately (e.g., USD, NGN, EUR, GBP, CAD) from symbols or headers.
-3. Extract openingBalance, closingBalance, reportedInflows, and reportedOutflows if shown on the statement.
-4. Classify each transaction into the standard categories and mark recurring charges (subscriptions, rent, salaries, utilities) with isRecurring=true.
-5. Flag suspicious items in flagReason: duplicate charges, unexpected bank/FX/overdraft fees, unusually large outflows, or unexplained transfers.
-6. Provide clear forensic audit findings referencing exact transaction indices (0-based) in relatedIndices.`;
+1. Extract every credit and debit line item with exact ISO dates (YYYY-MM-DD), original descriptions, clean normalized merchant or recipient person names, and positive numeric amounts.
+2. NEVER merge, collapse, or skip repeated or identical transactions—if the same person or merchant was paid the exact same amount multiple times (even on the same day), output a separate transaction entry for EVERY line item.
+3. For peer-to-peer transfers (NIP, OPay, PalmPay, Kuda, Moniepoint, Zelle, Venmo, Cash App, PayPal, bank transfers, wires), set merchant to the full recipient/sender person name when present.
+4. Detect currency accurately (default NGN for Nigerian Naira ₦ or Nigerian banks, else USD, EUR, GBP, CAD if explicitly shown).
+5. Extract openingBalance, closingBalance, reportedInflows, and reportedOutflows if shown on the statement.
+6. Classify each transaction into the standard categories and mark recurring charges (subscriptions, rent, salaries, utilities) with isRecurring=true.
+7. Flag suspicious items in flagReason: duplicate charges, unexpected bank/SMS/EMTL/stamp-duty/FX/overdraft fees, unusually large outflows, or unexplained transfers.
+8. Provide clear forensic audit findings referencing exact transaction indices (0-based) in relatedIndices.`;
 
   const textContent =
     params.mimeType === 'application/pdf'
@@ -697,534 +759,185 @@ Rules:
   const parsed = safeParseAuditJson(response.text);
   return finalizeAuditResult(parsed, {
     fileName: params.fileName,
-    docSource: params.sourceType,
-    txSource: 'pdf',
+    docSource: isEmailFile ? 'gmail_alerts' : params.sourceType,
+    txSource: isEmailFile ? 'gmail' : 'pdf',
   });
-}
-
-function decodeBase64UrlToUtf8(data: string): string {
-  const normalized = data.replace(/-/g, '+').replace(/_/g, '/');
-  return Buffer.from(normalized, 'base64').toString('utf8');
-}
-
-function stripHtmlTags(html: string): string {
-  return html
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-interface GmailPart {
-  mimeType?: string;
-  filename?: string;
-  body?: { data?: string; attachmentId?: string; size?: number };
-  parts?: GmailPart[];
-}
-
-function extractEmailBodyAndAttachments(
-  payload: GmailPart | undefined,
-  meta: { messageId: string; subject: string; from: string; date: string }
-) {
-  let plainText = '';
-  let htmlText = '';
-  const attachments: Array<{
-    messageId: string;
-    attachmentId: string;
-    fileName: string;
-    subject: string;
-    from: string;
-    date: string;
-    size: number;
-  }> = [];
-
-  function walk(part: GmailPart | undefined) {
-    if (!part) return;
-    const fileName = part.filename ?? '';
-    if (
-      fileName &&
-      part.body?.attachmentId &&
-      (fileName.toLowerCase().endsWith('.pdf') ||
-        part.mimeType === 'application/pdf')
-    ) {
-      attachments.push({
-        messageId: meta.messageId,
-        attachmentId: part.body.attachmentId,
-        fileName,
-        subject: meta.subject,
-        from: meta.from,
-        date: meta.date,
-        size: Number(part.body.size ?? 0),
-      });
-    }
-
-    if (part.mimeType === 'text/plain' && part.body?.data) {
-      plainText += `\n${decodeBase64UrlToUtf8(part.body.data)}`;
-    } else if (part.mimeType === 'text/html' && part.body?.data) {
-      htmlText += `\n${stripHtmlTags(decodeBase64UrlToUtf8(part.body.data))}`;
-    }
-
-    if (Array.isArray(part.parts)) {
-      for (const child of part.parts) {
-        walk(child);
-      }
-    }
-  }
-
-  walk(payload);
-  const body = (plainText.trim() || htmlText.trim()).slice(0, 2800);
-  return { body, attachments };
 }
 
 async function createServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  // Safe security headers compatible with iframe embedding and external Google Fonts
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=()'
+    );
+    next();
+  });
+
   app.use(express.json({ limit: '25mb' }));
 
+  const statementRateLimiter = createIpRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: 25,
+    label: 'statement audit',
+  });
+
+  const askRateLimiter = createIpRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: 45,
+    label: 'analyst inquiry',
+  });
+
+  const visitorCookieLimiter = createIpRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: 120,
+    label: 'visitor session',
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    const aiConfigured = Boolean(
+      process.env.GEMINI_API_KEY &&
+        process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
+    );
+    res.json({
+      ok: true,
+      mode: process.env.NODE_ENV === 'production' ? 'production' : 'development',
+      aiConfigured,
+      statelessMultiUser: true,
+    });
   });
 
-  app.post('/api/audit/statement', async (req: Request, res: Response) => {
-    try {
-      const { fileName, mimeType, base64Data, sourceType } = req.body ?? {};
-      if (
-        typeof fileName !== 'string' ||
-        !fileName.trim() ||
-        typeof base64Data !== 'string' ||
-        !base64Data.trim()
-      ) {
-        res.status(400).json({ error: 'Valid fileName and base64Data are required.' });
-        return;
-      }
+  app.post(
+    '/api/track/visitor-cookie',
+    visitorCookieLimiter,
+    (req: Request, res: Response) => {
+      const origin = req.headers.origin;
+      const expectedHost =
+        (typeof req.headers['x-forwarded-host'] === 'string'
+          ? req.headers['x-forwarded-host'].split(',')[0].trim()
+          : undefined) || req.headers.host;
+      const customHeader = req.headers['x-requested-with'];
 
-      const allowedTypes = ['application/pdf', 'text/csv', 'text/plain'];
-      const safeMime =
-        typeof mimeType === 'string' && allowedTypes.includes(mimeType)
-          ? mimeType
-          : 'application/pdf';
-
-      if (base64Data.length > 28_000_000) {
-        res.status(413).json({
-          error: 'Statement file is too large. Maximum supported size is 20 MB.',
-        });
-        return;
-      }
-
-      const result = await runStatementAudit({
-        fileName: fileName.trim().slice(0, 180),
-        mimeType: safeMime,
-        base64Data,
-        sourceType:
-          sourceType === 'gmail_attachment' ? 'gmail_attachment' : 'pdf_upload',
-      });
-
-      res.json(result);
-    } catch (err) {
-      const mapped = mapGeminiError(err);
-      res.status(mapped.status).json({ error: mapped.message });
-    }
-  });
-
-  app.post('/api/gmail/scan', async (req: Request, res: Response) => {
-    try {
-      const authHeader = req.headers.authorization;
-      if (!authHeader || !authHeader.startsWith('Bearer ')) {
-        res.status(401).json({
-          error: 'Missing Gmail access token. Please sign in with Google first.',
-        });
-        return;
-      }
-      const token = authHeader.slice('Bearer '.length).trim();
-      if (!token) {
-        res.status(401).json({ error: 'Invalid Gmail access token.' });
-        return;
-      }
-
-      const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
-      const defaultQuery =
-        '(bank OR statement OR transaction OR debit OR credit OR alert OR receipt OR payment OR invoice OR transfer OR zelle OR venmo)';
-      let effectiveQuery = rawQuery ? rawQuery.slice(0, 320) : defaultQuery;
-
-      const rawYear = typeof req.body?.year === 'string' ? req.body.year.trim() : '';
-      if (/^\d{4}$/.test(rawYear) && !/\b(after|before):/i.test(effectiveQuery)) {
-        const y = Number(rawYear);
-        effectiveQuery = `(${effectiveQuery}) after:${y}/01/01 before:${y + 1}/01/01`;
-      }
-
-      const requestedMax = Number(req.body?.maxResults ?? 40);
-      const maxResults = Number.isFinite(requestedMax)
-        ? Math.min(Math.max(Math.round(requestedMax), 1), 150)
-        : 40;
-      const combStatements = req.body?.combStatements !== false;
-
-      const fetchPaginatedIds = async (
-        searchQuery: string,
-        cap: number
-      ): Promise<Array<{ id: string }>> => {
-        const collected: Array<{ id: string }> = [];
-        let pageToken: string | undefined;
-        let pageGuard = 0;
-
-        while (collected.length < cap && pageGuard < 5) {
-          pageGuard += 1;
-          const pageLimit = Math.min(50, cap - collected.length);
-          const url = new URL('https://gmail.googleapis.com/gmail/v1/users/me/messages');
-          url.searchParams.set('q', searchQuery);
-          url.searchParams.set('maxResults', String(pageLimit));
-          if (pageToken) {
-            url.searchParams.set('pageToken', pageToken);
+      if (origin && expectedHost) {
+        try {
+          const originHost = new URL(origin).host;
+          if (originHost !== expectedHost && customHeader !== 'MeridianAudit') {
+            res.status(403).json({ error: 'Forbidden request origin.' });
+            return;
           }
-
-          const listRes = await fetch(url.toString(), {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-
-          if (listRes.status === 401) {
-            throw Object.assign(
-              new Error(
-                'Gmail session expired. Please sign in with Google again to refresh access.'
-              ),
-              { httpStatus: 401 }
-            );
-          }
-          if (listRes.status === 403) {
-            const errBody = await listRes.text();
-            const lowerErr = errBody.toLowerCase();
-            if (lowerErr.includes('insufficient') || lowerErr.includes('scope')) {
-              throw Object.assign(
-                new Error(
-                  'Gmail read permission was not checked on the Google consent screen. Sign in again and grant Gmail read access.'
-                ),
-                { httpStatus: 401 }
-              );
-            }
-            throw Object.assign(
-              new Error(
-                'Google denied access to Gmail for this request. Verify the Gmail API is enabled and your account is permitted, or paste/upload bank emails instead.'
-              ),
-              { httpStatus: 403 }
-            );
-          }
-          if (!listRes.ok) {
-            const errBody = await listRes.text();
-            throw Object.assign(
-              new Error(
-                `Gmail API request failed (${listRes.status}): ${errBody.slice(0, 200)}`
-              ),
-              { httpStatus: listRes.status }
-            );
-          }
-
-          const listData = (await listRes.json()) as {
-            messages?: Array<{ id: string }>;
-            nextPageToken?: string;
-          };
-          const validIds = (listData.messages ?? []).filter((m) =>
-            /^[A-Za-z0-9_-]+$/.test(m.id)
-          );
-          collected.push(...validIds);
-
-          if (!listData.nextPageToken || validIds.length === 0) {
-            break;
-          }
-          pageToken = listData.nextPageToken;
+        } catch {
+          res.status(403).json({ error: 'Invalid request origin.' });
+          return;
         }
-
-        return collected;
-      };
-
-      let messageRefs: Array<{ id: string }> = [];
-      try {
-        messageRefs = await fetchPaginatedIds(effectiveQuery, maxResults);
-
-        // Also sweep for attached PDF bank statements when combing all statements
-        if (combStatements) {
-          const yearSuffix =
-            /^\d{4}$/.test(rawYear)
-              ? ` after:${Number(rawYear)}/01/01 before:${Number(rawYear) + 1}/01/01`
-              : '';
-          const pdfStatementQuery = `has:attachment filename:pdf (statement OR bank OR estatement OR account OR invoice OR card)${yearSuffix}`;
-          const pdfRefs = await fetchPaginatedIds(pdfStatementQuery, 50);
-          const seenIds = new Set(messageRefs.map((m) => m.id));
-          for (const ref of pdfRefs) {
-            if (!seenIds.has(ref.id)) {
-              seenIds.add(ref.id);
-              messageRefs.push(ref);
-            }
-          }
-        }
-      } catch (gmailErr: unknown) {
-        const status =
-          typeof gmailErr === 'object' &&
-          gmailErr !== null &&
-          'httpStatus' in gmailErr
-            ? Number((gmailErr as { httpStatus: unknown }).httpStatus)
-            : 500;
-        const msg =
-          gmailErr instanceof Error ? gmailErr.message : 'Gmail API error.';
-        res.status(status).json({ error: msg });
+      } else if (customHeader !== 'MeridianAudit') {
+        res.status(403).json({ error: 'Missing required request header.' });
         return;
       }
 
-      if (messageRefs.length === 0) {
-        res.json({
-          scannedCount: 0,
-          matchedEmailCount: 0,
-          document: null,
-          transactions: [],
-          findings: [],
-          attachments: [],
-        });
-        return;
-      }
-
-      const emailPayloads: Array<{
-        id: string;
-        subject: string;
-        from: string;
-        date: string;
-        snippet: string;
-        body: string;
-      }> = [];
-      const discoveredAttachments: Array<{
-        messageId: string;
-        attachmentId: string;
-        fileName: string;
-        subject: string;
-        from: string;
-        date: string;
-        size: number;
-      }> = [];
-      const seenAttKeys = new Set<string>();
-
-      // Fetch message details in controlled batches of 10
-      for (let i = 0; i < messageRefs.length; i += 10) {
-        const batch = messageRefs.slice(i, i + 10);
-        const fetched = await Promise.all(
-          batch.map(async (ref) => {
-            const msgRes = await fetch(
-              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${ref.id}?format=full`,
-              { headers: { Authorization: `Bearer ${token}` } }
-            );
-            if (!msgRes.ok) return null;
-            return msgRes.json();
-          })
-        );
-
-        for (const msg of fetched) {
-          if (!msg || !msg.id) continue;
-          const headers: Array<{ name: string; value: string }> =
-            msg.payload?.headers ?? [];
-          const getHeader = (name: string) =>
-            headers.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value ??
-            '';
-          const subject = getHeader('Subject') || '(No Subject)';
-          const from = getHeader('From') || 'Unknown Sender';
-          const date = getHeader('Date') || '';
-
-          const extracted = extractEmailBodyAndAttachments(msg.payload, {
-            messageId: msg.id,
-            subject,
-            from,
-            date,
-          });
-          for (const att of extracted.attachments) {
-            const k = `${att.messageId}:${att.attachmentId}`;
-            if (!seenAttKeys.has(k)) {
-              seenAttKeys.add(k);
-              discoveredAttachments.push(att);
-            }
-          }
-
-          emailPayloads.push({
-            id: msg.id,
-            subject,
-            from,
-            date,
-            snippet: String(msg.snippet ?? ''),
-            body: extracted.body || String(msg.snippet ?? ''),
-          });
+      const rawCookieHeader = req.headers.cookie ?? '';
+      const cookies: Record<string, string> = {};
+      for (const pair of rawCookieHeader.split(';')) {
+        const eqIdx = pair.indexOf('=');
+        if (eqIdx === -1) continue;
+        const name = pair.slice(0, eqIdx).trim();
+        const val = pair.slice(eqIdx + 1).trim();
+        if (name && val) {
+          cookies[name] = decodeURIComponent(val);
         }
       }
 
-      if (emailPayloads.length === 0) {
-        res.json({
-          scannedCount: 0,
-          matchedEmailCount: 0,
-          document: null,
-          transactions: [],
-          findings: [],
-          attachments: [],
-        });
-        return;
-      }
+      const existingVid = cookies.meridian_vid;
+      const existingSid = cookies.meridian_sid;
+      const vidValid =
+        typeof existingVid === 'string' &&
+        /^v_[a-zA-Z0-9_-]{16,48}$/.test(existingVid);
+      const sidValid =
+        typeof existingSid === 'string' &&
+        /^s_[a-zA-Z0-9_-]{16,48}$/.test(existingSid);
 
-      const ai = getGenAIClient();
-      const CHUNK_SIZE = 35;
-      const mergedTransactions: RawExtractedTx[] = [];
-      const mergedFindings: RawExtractedFinding[] = [];
-      let detectedCurrency = 'USD';
-      let detectedBankName = 'Gmail Inbox Alerts';
-      let detectedPeriod = 'Audited Period';
-      const summaries: string[] = [];
+      const visitorId = vidValid
+        ? existingVid
+        : `v_${crypto.randomUUID().replace(/-/g, '')}`;
+      const sessionId = sidValid
+        ? existingSid
+        : `s_${crypto.randomUUID().replace(/-/g, '')}`;
 
-      for (let startIdx = 0; startIdx < emailPayloads.length; startIdx += CHUNK_SIZE) {
-        const chunk = emailPayloads.slice(startIdx, startIdx + CHUNK_SIZE);
-        const digest = chunk
-          .map(
-            (e, idx) =>
-              `[EMAIL #${startIdx + idx + 1}]\nFrom: ${e.from}\nDate: ${e.date}\nSubject: ${e.subject}\nContent: ${e.body}`
-          )
-          .join('\n\n---\n\n');
+      const isHttps =
+        req.secure || req.headers['x-forwarded-proto'] === 'https';
+      const cookieFlags = isHttps
+        ? 'Path=/; HttpOnly; Secure; SameSite=None; Partitioned'
+        : 'Path=/; HttpOnly; SameSite=Lax';
 
-        const response = await generateContentWithRetry(ai, {
-          contents: `You are a Forensic Financial Auditor analyzing emails ${startIdx + 1}–${startIdx + chunk.length} from a user's Gmail inbox.
-Extract ONLY real, confirmed financial transactions (bank debit/credit alerts, card charge receipts, Zelle/Venmo/wire/transfer confirmations, salary/invoice payments, subscription renewals, bank fee notices).
-IGNORE promotional emails, newsletters, marketing offers, OTP login codes, or failed/unconfirmed quotes.
-For each confirmed transaction:
-- Convert Date to ISO YYYY-MM-DD
-- Include clean merchant or recipient/sender person name and original concise description/subject
-- Detect the primary currency accurately
-- Flag suspicious charges, duplicate alerts, unexpected fees, or recurring subscriptions
-- Set emailIndex to the exact [EMAIL #N] number shown above from which the transaction came
-- Populate bankName as "Gmail Inbox Alerts" (or primary detected bank if all from one bank) and periodLabel as the date span of extracted transactions.
-
-EMAILS TO AUDIT:
-${digest}`,
-          config: {
-            systemInstruction:
-              'Extract only genuine, verifiable financial transactions from email alerts and receipts. Return strictly valid JSON matching the schema.',
-            responseMimeType: 'application/json',
-            responseSchema: buildStatementSchema(),
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-          },
-        });
-
-        const parsed = safeParseAuditJson(response.text);
-        if (parsed.currency) detectedCurrency = parsed.currency;
-        if (parsed.bankName && parsed.bankName !== 'Financial Institution') {
-          detectedBankName = parsed.bankName;
-        }
-        if (parsed.periodLabel) detectedPeriod = parsed.periodLabel;
-        if (parsed.executiveSummary) summaries.push(parsed.executiveSummary);
-
-        const txOffset = mergedTransactions.length;
-        const chunkTxs = Array.isArray(parsed.transactions) ? parsed.transactions : [];
-        mergedTransactions.push(...chunkTxs);
-
-        const chunkFindings = Array.isArray(parsed.findings) ? parsed.findings : [];
-        for (const f of chunkFindings) {
-          mergedFindings.push({
-            ...f,
-            relatedIndices: (f.relatedIndices ?? []).map((i) => i + txOffset),
-          });
-        }
-      }
-
-      const yearLabel = /^\d{4}$/.test(rawYear) ? ` (${rawYear})` : '';
-      const finalized = finalizeAuditResult(
-        {
-          bankName: detectedBankName,
-          periodLabel: yearLabel ? `${rawYear} Inbox Scan` : detectedPeriod,
-          currency: detectedCurrency,
-          executiveSummary:
-            summaries[0] ||
-            `Combed ${emailPayloads.length} emails${yearLabel} and found ${discoveredAttachments.length} PDF statement attachments.`,
-          transactions: mergedTransactions,
-          findings: mergedFindings,
-        },
-        {
-          fileName: `Gmail Inbox Scan${yearLabel} (${emailPayloads.length} emails)`,
-          docSource: 'gmail_alerts',
-          txSource: 'gmail',
-          emailPayloads,
-        }
-      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Set-Cookie', [
+        `meridian_vid=${encodeURIComponent(visitorId)}; Max-Age=31536000; ${cookieFlags}`,
+        `meridian_sid=${encodeURIComponent(sessionId)}; Max-Age=1800; ${cookieFlags}`,
+      ]);
 
       res.json({
-        scannedCount: emailPayloads.length,
-        matchedEmailCount: emailPayloads.length,
-        document: finalized.transactions.length > 0 ? finalized.document : null,
-        transactions: finalized.transactions,
-        findings: finalized.findings,
-        attachments: discoveredAttachments,
+        visitorId,
+        sessionId,
+        isNewVisitor: !vidValid,
+        isNewSession: !sidValid,
+        cookieMode: 'httpOnly',
       });
-    } catch (err) {
-      const mapped = mapGeminiError(err);
-      res.status(mapped.status).json({ error: mapped.message });
     }
-  });
+  );
 
-  app.post('/api/gmail/audit-attachment', async (req: Request, res: Response) => {
-    try {
-      const authHeader = req.headers.authorization;
-      if (!authHeader || !authHeader.startsWith('Bearer ')) {
-        res.status(401).json({
-          error: 'Missing Gmail access token. Please sign in with Google first.',
+  app.post(
+    '/api/audit/statement',
+    statementRateLimiter,
+    async (req: Request, res: Response) => {
+      try {
+        const { fileName, mimeType, base64Data, sourceType } = req.body ?? {};
+        if (
+          typeof fileName !== 'string' ||
+          !fileName.trim() ||
+          typeof base64Data !== 'string' ||
+          !base64Data.trim()
+        ) {
+          res
+            .status(400)
+            .json({ error: 'Valid fileName and base64Data are required.' });
+          return;
+        }
+
+        const allowedTypes = ['application/pdf', 'text/csv', 'text/plain'];
+        const safeMime =
+          typeof mimeType === 'string' && allowedTypes.includes(mimeType)
+            ? mimeType
+            : 'application/pdf';
+
+        if (base64Data.length > 28_000_000) {
+          res.status(413).json({
+            error: 'Statement file is too large. Maximum supported size is 20 MB.',
+          });
+          return;
+        }
+
+        const result = await runStatementAudit({
+          fileName: fileName.trim().slice(0, 180),
+          mimeType: safeMime,
+          base64Data,
+          sourceType:
+            sourceType === 'gmail_attachment' ? 'gmail_attachment' : 'pdf_upload',
         });
-        return;
+
+        res.json(result);
+      } catch (err) {
+        const mapped = mapGeminiError(err);
+        res.status(mapped.status).json({ error: mapped.message });
       }
-      const token = authHeader.slice('Bearer '.length).trim();
-      const { messageId, attachmentId, fileName } = req.body ?? {};
-
-      if (
-        typeof messageId !== 'string' ||
-        !/^[A-Za-z0-9_-]+$/.test(messageId) ||
-        typeof attachmentId !== 'string' ||
-        !/^[A-Za-z0-9_-]+$/.test(attachmentId)
-      ) {
-        res.status(400).json({ error: 'Invalid Gmail messageId or attachmentId.' });
-        return;
-      }
-
-      const attRes = await fetch(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${messageId}/attachments/${attachmentId}`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-
-      if (attRes.status === 401 || attRes.status === 403) {
-        res.status(401).json({
-          error: 'Gmail session expired. Please sign in with Google again.',
-        });
-        return;
-      }
-      if (!attRes.ok) {
-        res.status(attRes.status).json({
-          error: `Could not download attachment from Gmail (${attRes.status}).`,
-        });
-        return;
-      }
-
-      const attJson = (await attRes.json()) as { data?: string };
-      if (!attJson.data) {
-        res.status(404).json({ error: 'Attachment payload is empty.' });
-        return;
-      }
-
-      const standardBase64 = attJson.data.replace(/-/g, '+').replace(/_/g, '/');
-      const result = await runStatementAudit({
-        fileName:
-          typeof fileName === 'string' && fileName.trim()
-            ? fileName.trim().slice(0, 180)
-            : 'gmail-statement.pdf',
-        mimeType: 'application/pdf',
-        base64Data: standardBase64,
-        sourceType: 'gmail_attachment',
-      });
-
-      res.json(result);
-    } catch (err) {
-      const mapped = mapGeminiError(err);
-      res.status(mapped.status).json({ error: mapped.message });
     }
-  });
+  );
 
-  app.post('/api/audit/ask', async (req: Request, res: Response) => {
+  app.post('/api/audit/ask', askRateLimiter, async (req: Request, res: Response) => {
     try {
       const { question, summaryContext } = req.body ?? {};
       if (typeof question !== 'string' || !question.trim()) {
@@ -1232,10 +945,19 @@ ${digest}`,
         return;
       }
 
+      const serializedContext = JSON.stringify(summaryContext ?? {});
+      if (serializedContext.length > 1_800_000) {
+        res.status(413).json({
+          error:
+            'Summary context is too large for a single inquiry. Filter by year and retry.',
+        });
+        return;
+      }
+
       const ai = getGenAIClient();
       const response = await generateContentWithRetry(ai, {
         contents: `AUDIT DATA CONTEXT (JSON):
-${JSON.stringify(summaryContext ?? {}, null, 2)}
+${serializedContext}
 
 USER QUESTION:
 ${question.trim().slice(0, 1200)}`,
@@ -1255,6 +977,45 @@ ${question.trim().slice(0, 1200)}`,
     }
   });
 
+  // Never fall through to SPA HTML on unknown /api/* routes
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Ensure JSON parse errors or oversized uploads on /api/* always return JSON
+  app.use(
+    (
+      err: unknown,
+      req: Request,
+      res: Response,
+      next: NextFunction
+    ): void => {
+      if (!err) {
+        next();
+        return;
+      }
+      const errObj = err as { type?: string; status?: number; message?: string };
+      if (req.path.startsWith('/api')) {
+        if (errObj.type === 'entity.too.large' || errObj.status === 413) {
+          res.status(413).json({
+            error:
+              'Request payload is too large. Keep statements under 20 MB per upload.',
+          });
+          return;
+        }
+        if (errObj.type === 'entity.parse.failed' || errObj.status === 400) {
+          res.status(400).json({ error: 'Invalid JSON request payload.' });
+          return;
+        }
+        res.status(errObj.status && errObj.status >= 400 ? errObj.status : 500).json({
+          error: errObj.message || 'Unexpected server error.',
+        });
+        return;
+      }
+      next(err);
+    }
+  );
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1263,15 +1024,46 @@ ${question.trim().slice(0, 1200)}`,
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
+    const distDir = path.resolve(__dirname, 'dist');
+    const indexHtmlPath = path.resolve(distDir, 'index.html');
+    app.use(
+      '/assets',
+      express.static(path.resolve(distDir, 'assets'), {
+        maxAge: '7d',
+        immutable: true,
+      })
+    );
+    app.use(
+      express.static(distDir, {
+        index: false,
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+      if (!fs.existsSync(indexHtmlPath)) {
+        res
+          .status(503)
+          .send('Application bundle is not built yet. Run npm run build first.');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(indexHtmlPath);
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Meridian Audit server listening on port ${PORT}`);
   });
+
+  const gracefulShutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down Meridian Audit server...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 createServer().catch((err) => {

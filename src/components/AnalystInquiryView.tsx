@@ -1,12 +1,23 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Send, Loader2 } from 'lucide-react';
 import type {
   AnalystInquiryMessage,
   AuditFinding,
   AuditTransaction,
+  BudgetPreferences,
   StatementDocument,
 } from '../types/audit';
-import type { AuditMetricsSummary } from '../lib/auditAnalytics';
+import {
+  computeFinancialHealthAndRunway,
+  computeMonthlySpikeDigest,
+  computePaydayAndBudgets,
+  computeTaxSummary,
+  type AuditMetricsSummary,
+} from '../lib/auditAnalytics';
+import {
+  loadTempAnalystChat,
+  saveTempAnalystChat,
+} from '../lib/tempSessionStorage';
 import {
   BITMOJI_PERSONAS,
   BitmojiAvatar,
@@ -18,14 +29,16 @@ interface AnalystInquiryViewProps {
   documents: StatementDocument[];
   findings: AuditFinding[];
   transactions: AuditTransaction[];
+  budgetPrefs: BudgetPreferences;
   coachPersona?: BitmojiPersonaId;
+  onQuestionAsked?: () => void;
 }
 
 const PRESET_QUESTIONS = [
-  'Where can I save $100+ per month based on these statements?',
-  'Which subscriptions increased in price or seem underused?',
-  'List all bank fees, ATM surcharges, and duplicate charges.',
-  'How does my monthly spending pace compare to my take-home pay?',
+  'Where can I save ₦50,000+ per month based on these statements?',
+  'What is my financial health score, cash runway, and savings goal gap?',
+  'Summarize my business & tax-deductible expenses and self-transfers.',
+  'Why did my monthly spending change, and which subscriptions increased?',
 ];
 
 export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
@@ -33,12 +46,26 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
   documents,
   findings,
   transactions,
+  budgetPrefs,
   coachPersona = 'maya',
+  onQuestionAsked,
 }) => {
-  const [messages, setMessages] = useState<AnalystInquiryMessage[]>([]);
+  const [messages, setMessages] = useState<AnalystInquiryMessage[]>(() =>
+    transactions.length > 0
+      ? loadTempAnalystChat<AnalystInquiryMessage>()
+      : []
+  );
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (transactions.length === 0) {
+      setMessages([]);
+      return;
+    }
+    saveTempAnalystChat(messages);
+  }, [messages, transactions.length]);
 
   const personaMeta =
     BITMOJI_PERSONAS.find((p) => p.id === coachPersona) ?? BITMOJI_PERSONAS[0];
@@ -63,6 +90,16 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
     setError(null);
 
     try {
+      const budgetSummary = computePaydayAndBudgets(transactions, budgetPrefs);
+      const taxSummary = computeTaxSummary(transactions);
+      const financialHealth = computeFinancialHealthAndRunway(
+        metrics,
+        documents,
+        budgetSummary,
+        budgetPrefs
+      );
+      const monthlySpikeDigest = computeMonthlySpikeDigest(transactions);
+
       const summaryContext = {
         currency: metrics.primaryCurrency,
         totals: {
@@ -73,11 +110,24 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
           totalBankFees: metrics.totalFees,
           recurringExpenses: metrics.recurringTotal,
           recoverableSavings: metrics.recoverableSavings,
+          selfTransfersExcludedTotal: metrics.selfTransfersTotal,
+          selfTransfersExcludedCount: metrics.selfTransfersCount,
         },
+        financialHealth,
+        budgetSummary,
+        taxSummary,
+        monthlySpikeDigest,
         subscriptions: metrics.subscriptions,
         categoryBreakdown: metrics.categoryBreakdown,
         monthlyCashflow: metrics.monthlyBuckets,
-        topMerchants: metrics.topMerchants,
+        recipientDirectoryAll: metrics.allRecipients.map((r) => ({
+          name: r.merchant,
+          totalSent: r.total,
+          timesSent: r.sentCount,
+          totalReceived: r.totalReceived,
+          category: r.category,
+          lastDate: r.lastDate,
+        })),
         documents: documents.map((d) => ({
           fileName: d.fileName,
           bankName: d.bankName,
@@ -94,13 +144,17 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
           title: f.title,
           detail: f.detail,
           impactAmount: f.impactAmount,
+          reviewStatus: f.reviewStatus ?? 'pending',
         })),
-        transactionsSample: transactions.slice(0, 120).map((t) => ({
+        totalTransactionsInView: transactions.length,
+        transactionsLedger: transactions.slice(0, 500).map((t) => ({
           date: t.date,
           merchant: t.merchant,
           category: t.category,
           type: t.type,
           amount: t.amount,
+          taxTag: t.taxTag ?? 'personal',
+          isSelfTransfer: Boolean(t.isSelfTransfer),
           flagReason: t.flagReason,
           isRecurring: t.isRecurring,
           matchedReceiptSubject: t.matchedReceipt?.subject ?? null,
@@ -138,6 +192,7 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
         }),
       };
       setMessages((prev) => [...prev, analystMsg]);
+      onQuestionAsked?.();
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Unable to complete analyst inquiry.'
@@ -154,13 +209,13 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
           Ask {personaMeta.name} · Money Analyst & Cashflow Brief
         </h2>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Ask questions grounded strictly in your uploaded statements and matched Gmail receipts
+          Ask questions grounded strictly in your uploaded statements and email receipts
         </p>
       </div>
 
       {/* Executive Summaries per Source */}
       {documents.length > 0 && (
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <section className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
             Statement Summaries
           </h3>
@@ -188,8 +243,8 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
       )}
 
       {/* Interactive Inquiry Box */}
-      <section className="flex flex-col rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="border-b border-slate-100 px-5 py-4 dark:border-slate-800">
+      <section className="flex min-w-0 flex-col rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div className="border-b border-slate-100 px-4 py-3.5 sm:px-5 sm:py-4 dark:border-slate-800">
           <p className="text-xs font-medium text-slate-600 dark:text-slate-400">
             Quick Questions
           </p>
@@ -208,7 +263,7 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
           </div>
         </div>
 
-        <div className="flex min-h-[260px] max-h-[440px] flex-col gap-4 overflow-y-auto p-5">
+        <div className="flex min-h-[260px] max-h-[440px] flex-col gap-4 overflow-y-auto p-3.5 sm:p-5">
           {messages.length === 0 ? (
             <div className="my-auto flex flex-col items-center justify-center gap-3 text-center">
               <BitmojiAvatar
@@ -244,18 +299,18 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
                   />
                 )}
                 <div
-                  className={`flex flex-col gap-1 ${
+                  className={`flex min-w-0 max-w-full flex-col gap-1 ${
                     msg.role === 'user' ? 'items-end' : 'items-start'
                   }`}
                 >
-                  <div className="flex items-center gap-2 text-[11px] text-slate-400 dark:text-slate-500">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400 dark:text-slate-500">
                     <span className="font-medium text-slate-600 dark:text-slate-300">
                       {msg.role === 'user' ? 'You' : `${personaMeta.name} · Meridian Analyst`}
                     </span>
                     <span>{msg.timestamp}</span>
                   </div>
                   <div
-                    className={`max-w-3xl whitespace-pre-wrap rounded-2xl px-4 py-3 text-xs leading-relaxed ${
+                    className={`max-w-full sm:max-w-3xl break-words whitespace-pre-wrap rounded-2xl px-4 py-3 text-xs leading-relaxed ${
                       msg.role === 'user'
                         ? 'bg-slate-900 text-white dark:bg-blue-600'
                         : 'border border-slate-200 bg-slate-50 text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
@@ -288,7 +343,7 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
             e.preventDefault();
             void askAnalyst(input);
           }}
-          className="flex items-center gap-2 border-t border-slate-200 p-4 dark:border-slate-800"
+          className="flex items-center gap-2 border-t border-slate-200 px-3 py-3 sm:p-4 dark:border-slate-800"
         >
           <input
             type="text"
@@ -297,11 +352,11 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
             disabled={isLoading || transactions.length === 0}
             placeholder={
               transactions.length === 0
-                ? 'Load sample audit, upload a PDF, or scan Gmail first...'
-                : `Ask ${personaMeta.name} about your money, fees, or subscriptions...`
+                ? 'Load sample audit, upload a PDF, or paste bank emails first...'
+                : `Ask ${personaMeta.name} about your money, transfers, fees, or subscriptions...`
             }
             aria-label="Ask financial analyst"
-            className="h-10 flex-1 rounded-xl border border-slate-200 bg-slate-50/50 px-3 text-xs text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+            className="h-10 min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50/50 px-3 text-xs text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
           />
           <button
             type="submit"
