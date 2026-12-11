@@ -118,6 +118,18 @@ async function parseApiJson<T extends { error?: string }>(res: Response): Promis
   try {
     return JSON.parse(raw) as T;
   } catch {
+    if (res.status === 413) {
+      return {
+        error:
+          'This file exceeds the hosting upload payload limit (~3 MB per PDF on serverless hosting). Try splitting by month or uploading a CSV export.',
+      } as T;
+    }
+    if (res.status === 504) {
+      return {
+        error:
+          'The statement took too long to audit in a single request. Try uploading one monthly statement at a time.',
+      } as T;
+    }
     return {
       error: res.ok
         ? 'Received an invalid response format from the server.'
