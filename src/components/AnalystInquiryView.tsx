@@ -5,6 +5,7 @@ import type {
   AuditFinding,
   AuditTransaction,
   BudgetPreferences,
+  PersonProfile,
   StatementDocument,
 } from '../types/audit';
 import { type AuditMetricsSummary } from '../lib/auditAnalytics';
@@ -25,6 +26,7 @@ interface AnalystInquiryViewProps {
   findings: AuditFinding[];
   transactions: AuditTransaction[];
   budgetPrefs: BudgetPreferences;
+  peopleProfiles?: PersonProfile[];
   coachPersona?: BitmojiPersonaId;
   onQuestionAsked?: () => void;
 }
@@ -42,6 +44,7 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
   findings,
   transactions,
   budgetPrefs,
+  peopleProfiles,
   coachPersona = 'maya',
   onQuestionAsked,
 }) => {
@@ -92,6 +95,7 @@ export const AnalystInquiryView: React.FC<AnalystInquiryViewProps> = ({
         findings,
         transactions,
         budgetPrefs,
+        peopleProfiles,
       });
 
       const analystMsg: AnalystInquiryMessage = {

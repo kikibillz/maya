@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type {
   AuditTransaction,
+  PersonProfile,
   TaxTag,
   TransactionCategory,
 } from '../types/audit';
@@ -21,6 +22,7 @@ import {
   computeTaxSummary,
   exportTransactionsToCsv,
   formatCurrency,
+  matchesNameQuery,
 } from '../lib/auditAnalytics';
 import { BitmojiSticker } from './BitmojiCoach';
 
@@ -72,6 +74,7 @@ function getMerchantInitials(merchant: string): string {
 
 interface LedgerViewProps {
   transactions: AuditTransaction[];
+  peopleProfiles?: PersonProfile[];
   initialCategoryFilter: TransactionCategory | 'All';
   initialSearchQuery?: string;
   availableYears?: string[];
@@ -88,6 +91,7 @@ interface LedgerViewProps {
 
 export const LedgerView: React.FC<LedgerViewProps> = ({
   transactions,
+  peopleProfiles,
   initialCategoryFilter,
   initialSearchQuery = '',
   availableYears = [],
@@ -135,8 +139,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
   }, [transactions, selectedTxId]);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+    const trimmed = search.trim();
     const list = transactions.filter((tx) => {
       if (highlightedIds && !highlightedIds.includes(tx.id)) return false;
       if (typeFilter !== 'all' && tx.type !== typeFilter) return false;
@@ -147,13 +150,13 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
       if (receiptsOnly && !tx.matchedReceipt) return false;
       if (selfTransferFilter === 'exclude' && tx.isSelfTransfer) return false;
       if (selfTransferFilter === 'only' && !tx.isSelfTransfer) return false;
-      if (tokens.length > 0) {
-        const hay = `${tx.date} ${tx.merchant} ${tx.description} ${tx.category} ${tx.sourceRef} ${
-          tx.matchedReceipt?.subject ?? ''
-        } ${tx.matchedReceipt?.from ?? ''} ${
-          tx.matchedReceipt?.summary ?? ''
-        }`.toLowerCase();
-        if (!tokens.every((tok) => hay.includes(tok))) return false;
+      if (trimmed) {
+        if (!matchesNameQuery(tx, trimmed, peopleProfiles)) {
+          // Also allow direct date prefix matching like "2026-04"
+          if (!tx.date.toLowerCase().includes(trimmed.toLowerCase())) {
+            return false;
+          }
+        }
       }
       return true;
     });
@@ -167,6 +170,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
     });
   }, [
     transactions,
+    peopleProfiles,
     highlightedIds,
     search,
     typeFilter,
@@ -185,10 +189,10 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
 
   const searchTotals = useMemo(() => {
     if (!search.trim()) return null;
-    const summary = computeRecipientBreakdown(filtered, search);
+    const summary = computeRecipientBreakdown(filtered, search, peopleProfiles);
     const currency = filtered[0]?.currency || transactions[0]?.currency || 'NGN';
     return { ...summary, currency };
-  }, [filtered, search, transactions]);
+  }, [filtered, search, transactions, peopleProfiles]);
 
   const selectedTx = useMemo(
     () => transactions.find((t) => t.id === selectedTxId) ?? null,
@@ -481,8 +485,21 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
               <strong className="font-mono tabular-nums text-slate-900 dark:text-white">
                 {searchTotals.sentCount} {searchTotals.sentCount === 1 ? 'time' : 'times'}
               </strong>{' '}
-              to &ldquo;{searchTotals.query}&rdquo;
+              to &ldquo;{searchTotals.matchedProfile?.displayName || searchTotals.query}&rdquo;
               {selectedYear !== 'all' ? ` in ${selectedYear}` : ''}
+              {searchTotals.expandedAliases.length > 1 && (
+                <span className="text-indigo-700 dark:text-indigo-400">
+                  {' '}
+                  · {searchTotals.expandedAliases.length} name variations merged
+                </span>
+              )}
+              {searchTotals.selfTransfersExcludedCount > 0 && (
+                <span className="text-slate-500 dark:text-slate-400">
+                  {' '}
+                  · {searchTotals.selfTransfersExcludedCount} self-transfer
+                  {searchTotals.selfTransfersExcludedCount === 1 ? '' : 's'} excluded
+                </span>
+              )}
               {searchTotals.identicalTransferCount > 0 && (
                 <span className="text-blue-700 dark:text-blue-400">
                   {' '}

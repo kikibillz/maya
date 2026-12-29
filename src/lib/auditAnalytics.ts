@@ -2,6 +2,8 @@ import type {
   AuditFinding,
   AuditTransaction,
   BudgetPreferences,
+  PersonProfile,
+  PersonRelationshipTag,
   StatementDocument,
   TaxTag,
   TransactionCategory,
@@ -83,6 +85,10 @@ export interface MerchantSummaryItem {
   isRecurring: boolean;
   isTransfer: boolean;
   lastDate: string;
+  profileId?: string;
+  relationship?: PersonRelationshipTag;
+  isMerged?: boolean;
+  aliasCount?: number;
 }
 
 export interface SubscriptionRadarItem {
@@ -128,6 +134,66 @@ export interface RecipientBreakdownSummary {
     count: number;
   }>;
   matchingTransactions: AuditTransaction[];
+  selfTransfersExcludedCount: number;
+  selfTransfersExcludedTotal: number;
+  matchedProfile: PersonProfile | null;
+  expandedAliases: string[];
+}
+
+export interface PeopleDirectoryEntry {
+  key: string;
+  profileId: string | null;
+  displayName: string;
+  aliases: string[];
+  relationship: PersonRelationshipTag | null;
+  notes: string;
+  isPerson: boolean;
+  isMerged: boolean;
+  totalSent: number;
+  sentCount: number;
+  totalReceived: number;
+  receivedCount: number;
+  netSent: number;
+  averageSent: number;
+  selfTransfersCount: number;
+  selfTransfersTotal: number;
+  totalTxCount: number;
+  firstDate: string | null;
+  lastDate: string | null;
+  primaryCategory: string;
+  sources: Array<'pdf' | 'gmail'>;
+  identicalTransferCount: number;
+  sameDayIdenticalCount: number;
+  identicalGroups: IdenticalTransferGroup[];
+  byYear: Array<{
+    year: string;
+    sent: number;
+    sentCount: number;
+    received: number;
+    receivedCount: number;
+    count: number;
+  }>;
+  matchingTransactions: AuditTransaction[];
+}
+
+export interface SuggestedMergeGroup {
+  id: string;
+  suggestedName: string;
+  reason: string;
+  confidence: 'high' | 'medium';
+  entryKeys: string[];
+  entryNames: string[];
+  combinedTxCount: number;
+  combinedTotalSent: number;
+}
+
+export interface PeopleDirectoryResult {
+  entries: PeopleDirectoryEntry[];
+  peopleCount: number;
+  merchantsCount: number;
+  totalSentToPeople: number;
+  totalReceivedFromPeople: number;
+  suggestedMerges: SuggestedMergeGroup[];
 }
 
 export interface AuditMetricsSummary {
@@ -192,104 +258,224 @@ export function filterFindingsByYear(
   });
 }
 
-export function computeRecipientBreakdown(
-  transactions: AuditTransaction[],
-  query: string
-): RecipientBreakdownSummary {
+function levenshteinDistance(a: string, b: string, maxDist = 3): number {
+  if (a === b) return 0;
+  const al = a.length;
+  const bl = b.length;
+  if (Math.abs(al - bl) > maxDist) return maxDist + 1;
+  if (al === 0) return bl;
+  if (bl === 0) return al;
+
+  let prev = new Array<number>(bl + 1);
+  let curr = new Array<number>(bl + 1);
+  for (let j = 0; j <= bl; j++) prev[j] = j;
+
+  for (let i = 1; i <= al; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= bl; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[bl];
+}
+
+function tokenizeForSearch(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function tokenMatchesFuzzy(
+  queryToken: string,
+  candidateTokens: string[],
+  allowInitial: boolean
+): boolean {
+  if (!queryToken) return true;
+  for (const ct of candidateTokens) {
+    if (ct === queryToken) return true;
+    if (ct.includes(queryToken)) return true;
+    if (queryToken.length >= 4 && ct.length >= 3 && queryToken.includes(ct)) {
+      return true;
+    }
+    if (
+      allowInitial &&
+      queryToken.length === 1 &&
+      /^[a-z]$/.test(queryToken) &&
+      ct.startsWith(queryToken)
+    ) {
+      return true;
+    }
+    if (queryToken.length >= 4 && ct.length >= 4) {
+      const maxDist = queryToken.length >= 6 ? 2 : 1;
+      if (levenshteinDistance(queryToken, ct, maxDist) <= maxDist) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function isTransferTransaction(tx: AuditTransaction): boolean {
+  return (
+    tx.category === 'Transfers & Remittance' ||
+    /\b(nip|opay|palmpay|kuda|moniepoint|trf|zelle|venmo|cash app|paypal|transfer|wire|remit|sent to)\b/i.test(
+      `${tx.merchant} ${tx.description}`
+    )
+  );
+}
+
+export function findMatchingProfileForTx(
+  tx: AuditTransaction,
+  profiles?: PersonProfile[]
+): PersonProfile | null {
+  if (!profiles || profiles.length === 0) return null;
+  const rawMerchant = (tx.merchant || tx.description || '').trim();
+  const txNorm = normalizeMerchantLabel(rawMerchant).toLowerCase();
+  const txCanonical = canonicalMerchantKey(rawMerchant);
+  const rawLower = rawMerchant.toLowerCase();
+
+  for (const profile of profiles) {
+    for (const alias of profile.aliases) {
+      const aliasTrim = alias.trim();
+      if (!aliasTrim) continue;
+      const aliasLower = aliasTrim.toLowerCase();
+      if (aliasLower === rawLower) return profile;
+      const aliasNorm = normalizeMerchantLabel(aliasTrim).toLowerCase();
+      if (aliasNorm && txNorm && aliasNorm === txNorm) return profile;
+      const aliasCanon = canonicalMerchantKey(aliasTrim);
+      if (aliasCanon && aliasCanon.length >= 3 && aliasCanon === txCanonical) {
+        return profile;
+      }
+    }
+  }
+  return null;
+}
+
+export function findMatchingProfilesForQuery(
+  query: string,
+  profiles?: PersonProfile[]
+): PersonProfile[] {
+  if (!profiles || profiles.length === 0) return [];
   const trimmed = query.trim().toLowerCase();
-  if (!trimmed) {
-    return {
-      query: '',
-      totalSent: 0,
-      sentCount: 0,
-      totalReceived: 0,
-      receivedCount: 0,
-      netSent: 0,
-      averageSent: 0,
-      identicalTransferCount: 0,
-      sameDayIdenticalCount: 0,
-      identicalGroups: [],
-      firstDate: null,
-      lastDate: null,
-      byYear: [],
-      matchingTransactions: [],
-    };
+  if (!trimmed) return [];
+  const qTokens = tokenizeForSearch(trimmed);
+  const qCanon = canonicalMerchantKey(trimmed);
+
+  return profiles.filter((p) => {
+    const names = [p.displayName, ...p.aliases];
+    const hayTokens = tokenizeForSearch(
+      `${p.displayName} ${p.aliases.join(' ')} ${p.relationship} ${p.notes ?? ''}`
+    );
+    if (names.some((n) => n.toLowerCase().includes(trimmed))) return true;
+    if (
+      qCanon.length >= 3 &&
+      names.some((n) => canonicalMerchantKey(n) === qCanon)
+    ) {
+      return true;
+    }
+    if (
+      qTokens.length > 0 &&
+      qTokens.every((qt) =>
+        tokenMatchesFuzzy(qt, hayTokens, qTokens.length >= 2)
+      )
+    ) {
+      return true;
+    }
+    return false;
+  });
+}
+
+export function matchesNameQuery(
+  tx: AuditTransaction,
+  query: string,
+  profiles?: PersonProfile[]
+): boolean {
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) return true;
+
+  // Check if query matches any saved PersonProfile (expands across all aliases)
+  if (profiles && profiles.length > 0) {
+    const matchedProfiles = findMatchingProfilesForQuery(trimmed, profiles);
+    if (matchedProfiles.length > 0) {
+      const txProfile = findMatchingProfileForTx(tx, profiles);
+      if (txProfile && matchedProfiles.some((mp) => mp.id === txProfile.id)) {
+        return true;
+      }
+    }
   }
 
-  const tokens = trimmed.split(/\s+/).filter(Boolean);
-  const queryCanonical = canonicalMerchantKey(query);
-  const matching = transactions
-    .filter((tx) => {
-      const hay = `${tx.merchant} ${tx.description} ${tx.category} ${
-        tx.matchedReceipt?.subject ?? ''
-      } ${tx.matchedReceipt?.from ?? ''} ${
-        tx.matchedReceipt?.summary ?? ''
-      }`.toLowerCase();
-      if (tokens.every((tok) => hay.includes(tok))) return true;
-      return (
-        queryCanonical.length >= 3 &&
-        canonicalMerchantKey(tx.merchant || tx.description) === queryCanonical
-      );
-    })
-    .sort((a, b) => b.date.localeCompare(a.date));
+  const hayText = `${tx.merchant} ${tx.description} ${tx.category} ${tx.sourceRef} ${
+    tx.matchedReceipt?.subject ?? ''
+  } ${tx.matchedReceipt?.from ?? ''} ${tx.matchedReceipt?.summary ?? ''}`.toLowerCase();
 
-  let totalSent = 0;
-  let sentCount = 0;
-  let totalReceived = 0;
-  let receivedCount = 0;
-  let firstDate: string | null = null;
-  let lastDate: string | null = null;
-  const yearMap = new Map<
-    string,
-    {
-      sent: number;
-      sentCount: number;
-      received: number;
-      receivedCount: number;
-      count: number;
-    }
-  >();
+  if (hayText.includes(trimmed)) return true;
+
+  const queryCanonical = canonicalMerchantKey(query);
+  if (
+    queryCanonical.length >= 3 &&
+    canonicalMerchantKey(tx.merchant || tx.description) === queryCanonical
+  ) {
+    return true;
+  }
+
+  const queryTokens = tokenizeForSearch(trimmed);
+  if (queryTokens.length === 0) return false;
+
+  const candidateTokens = tokenizeForSearch(hayText);
+  const allowInitial = queryTokens.length >= 2;
+  if (
+    queryTokens.every((qt) => tokenMatchesFuzzy(qt, candidateTokens, allowInitial))
+  ) {
+    return true;
+  }
+
+  // Handle flipped multi-word merchant names against normalized merchant tokens
+  const merchantNormTokens = tokenizeForSearch(
+    normalizeMerchantLabel(tx.merchant || tx.description)
+  );
+  if (
+    queryTokens.length >= 2 &&
+    queryTokens.every((qt) =>
+      tokenMatchesFuzzy(qt, merchantNormTokens, true)
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function computeIdenticalGroups(transactions: AuditTransaction[]): {
+  identicalGroups: IdenticalTransferGroup[];
+  identicalTransferCount: number;
+  sameDayIdenticalCount: number;
+} {
   const amountGroups = new Map<
     string,
     { amount: number; currency: string; dates: string[] }
   >();
 
-  for (const tx of matching) {
-    const year = /^\d{4}/.test(tx.date) ? tx.date.slice(0, 4) : 'Unknown';
-    const prev = yearMap.get(year) ?? {
-      sent: 0,
-      sentCount: 0,
-      received: 0,
-      receivedCount: 0,
-      count: 0,
+  for (const tx of transactions) {
+    if (tx.type !== 'debit' || tx.isSelfTransfer) continue;
+    const amtKey = `${tx.currency}|${tx.amount.toFixed(2)}`;
+    const grp = amountGroups.get(amtKey) ?? {
+      amount: tx.amount,
+      currency: tx.currency,
+      dates: [],
     };
-
-    if (tx.type === 'debit') {
-      totalSent += tx.amount;
-      sentCount += 1;
-      prev.sent += tx.amount;
-      prev.sentCount += 1;
-
-      const amtKey = `${tx.currency}|${tx.amount.toFixed(2)}`;
-      const grp = amountGroups.get(amtKey) ?? {
-        amount: tx.amount,
-        currency: tx.currency,
-        dates: [],
-      };
-      grp.dates.push(tx.date);
-      amountGroups.set(amtKey, grp);
-    } else {
-      totalReceived += tx.amount;
-      receivedCount += 1;
-      prev.received += tx.amount;
-      prev.receivedCount += 1;
-    }
-
-    prev.count += 1;
-    yearMap.set(year, prev);
-
-    if (!firstDate || tx.date < firstDate) firstDate = tx.date;
-    if (!lastDate || tx.date > lastDate) lastDate = tx.date;
+    grp.dates.push(tx.date);
+    amountGroups.set(amtKey, grp);
   }
 
   const identicalGroups: IdenticalTransferGroup[] = [];
@@ -320,13 +506,113 @@ export function computeRecipientBreakdown(
   }
 
   identicalGroups.sort((a, b) => b.count - a.count || b.total - a.total);
+  return { identicalGroups, identicalTransferCount, sameDayIdenticalCount };
+}
+
+export function computeRecipientBreakdown(
+  transactions: AuditTransaction[],
+  query: string,
+  peopleProfiles?: PersonProfile[]
+): RecipientBreakdownSummary {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    return {
+      query: '',
+      totalSent: 0,
+      sentCount: 0,
+      totalReceived: 0,
+      receivedCount: 0,
+      netSent: 0,
+      averageSent: 0,
+      identicalTransferCount: 0,
+      sameDayIdenticalCount: 0,
+      identicalGroups: [],
+      firstDate: null,
+      lastDate: null,
+      byYear: [],
+      matchingTransactions: [],
+      selfTransfersExcludedCount: 0,
+      selfTransfersExcludedTotal: 0,
+      matchedProfile: null,
+      expandedAliases: [],
+    };
+  }
+
+  const matchingProfiles = findMatchingProfilesForQuery(trimmed, peopleProfiles);
+  const matchedProfile = matchingProfiles.length === 1 ? matchingProfiles[0] : null;
+
+  const matching = transactions
+    .filter((tx) => matchesNameQuery(tx, trimmed, peopleProfiles))
+    .sort((a, b) => b.date.localeCompare(a.date));
+
+  let totalSent = 0;
+  let sentCount = 0;
+  let totalReceived = 0;
+  let receivedCount = 0;
+  let selfTransfersExcludedCount = 0;
+  let selfTransfersExcludedTotal = 0;
+  let firstDate: string | null = null;
+  let lastDate: string | null = null;
+  const aliasSet = new Set<string>();
+  const yearMap = new Map<
+    string,
+    {
+      sent: number;
+      sentCount: number;
+      received: number;
+      receivedCount: number;
+      count: number;
+    }
+  >();
+
+  for (const tx of matching) {
+    if (tx.merchant) aliasSet.add(tx.merchant.trim());
+
+    if (tx.isSelfTransfer) {
+      selfTransfersExcludedCount += 1;
+      if (tx.type === 'debit') {
+        selfTransfersExcludedTotal += tx.amount;
+      }
+      continue;
+    }
+
+    const year = /^\d{4}/.test(tx.date) ? tx.date.slice(0, 4) : 'Unknown';
+    const prev = yearMap.get(year) ?? {
+      sent: 0,
+      sentCount: 0,
+      received: 0,
+      receivedCount: 0,
+      count: 0,
+    };
+
+    if (tx.type === 'debit') {
+      totalSent += tx.amount;
+      sentCount += 1;
+      prev.sent += tx.amount;
+      prev.sentCount += 1;
+    } else {
+      totalReceived += tx.amount;
+      receivedCount += 1;
+      prev.received += tx.amount;
+      prev.receivedCount += 1;
+    }
+
+    prev.count += 1;
+    yearMap.set(year, prev);
+
+    if (!firstDate || tx.date < firstDate) firstDate = tx.date;
+    if (!lastDate || tx.date > lastDate) lastDate = tx.date;
+  }
+
+  const { identicalGroups, identicalTransferCount, sameDayIdenticalCount } =
+    computeIdenticalGroups(matching);
 
   const byYear = Array.from(yearMap.entries())
     .map(([year, stats]) => ({ year, ...stats }))
     .sort((a, b) => b.year.localeCompare(a.year));
 
   return {
-    query: query.trim(),
+    query: trimmed,
     totalSent,
     sentCount,
     totalReceived,
@@ -340,6 +626,383 @@ export function computeRecipientBreakdown(
     lastDate,
     byYear,
     matchingTransactions: matching,
+    selfTransfersExcludedCount,
+    selfTransfersExcludedTotal,
+    matchedProfile,
+    expandedAliases: Array.from(aliasSet).sort((a, b) => a.localeCompare(b)),
+  };
+}
+
+const KNOWN_MERCHANT_REGEX =
+  /\b(uber|bolt|jumia|konga|shoprite|spar|chicken republic|kfc|dominos|starbucks|cafe|coffee|restaurant|hotel|airbnb|netflix|spotify|apple|google|amazon|aws|microsoft|cloudstream|adobe|figma|slack|zoom|notion|mtn|airtel|glo|9mobile|dstv|gotv|startimes|ikedc|ekedc|aedc|ibedc|phcn|electricity|power|fuel|station|totalenergies|mobil|oando|shell|airline|air peace|arik|dana|ibom|fly|pharmacy|hospital|clinic|dental|insurance|supermarket|mart|store|mall|pos fee|stamp duty|emtl|sms alert|account maintenance|vat|commission|bank charge|interest|card fee|cot|charge|levy|salary|payroll)\b/i;
+
+function classifyIsPerson(
+  displayName: string,
+  aliases: string[],
+  txs: AuditTransaction[],
+  profile: PersonProfile | null
+): boolean {
+  if (profile?.entityType === 'person') return true;
+  if (profile?.entityType === 'merchant') return false;
+  if (
+    profile?.relationship &&
+    ['family', 'friend', 'contractor', 'landlord', 'client', 'loan'].includes(
+      profile.relationship
+    )
+  ) {
+    return true;
+  }
+
+  const combined = `${displayName} ${aliases.join(' ')}`;
+  if (KNOWN_MERCHANT_REGEX.test(combined)) return false;
+
+  const hasNonTransferCommercialCat = txs.every((t) =>
+    [
+      'Bank Fees & Interest',
+      'Software & Subscriptions',
+      'Housing & Utilities',
+      'Travel & Transport',
+      'Dining & Groceries',
+      'Shopping & Retail',
+      'Healthcare & Insurance',
+      'Income & Payroll',
+    ].includes(t.category)
+  );
+  if (hasNonTransferCommercialCat) return false;
+
+  const hasTransferCat = txs.some(
+    (t) => t.category === 'Transfers & Remittance' || isTransferTransaction(t)
+  );
+  if (hasTransferCat) return true;
+
+  // Heuristic: 2-word alpha name looks like a person
+  const normTokens = normalizeMerchantLabel(displayName)
+    .split(/\s+/)
+    .filter((w) => /^[a-zA-Z]+$/.test(w) && w.length >= 2);
+  if (normTokens.length === 2 || normTokens.length === 3) {
+    const looksBusiness =
+      /\b(ltd|llc|inc|plc|corp|limited|ventures|enterprises|services|solutions|global|group|media|studio|tech|labs|mart|shop|store|cafe|bar|lounge|kitchen)\b/i.test(
+        combined
+      );
+    if (!looksBusiness) return true;
+  }
+  return false;
+}
+
+function toTitleCaseIfAllCaps(name: string): string {
+  const clean = name.trim();
+  if (!clean) return clean;
+  if (clean === clean.toUpperCase() && /[A-Z]{3}/.test(clean)) {
+    return clean
+      .toLowerCase()
+      .replace(/\b[a-z]/g, (c) => c.toUpperCase());
+  }
+  return clean;
+}
+
+export function buildPeopleDirectory(
+  transactions: AuditTransaction[],
+  peopleProfiles: PersonProfile[] = []
+): PeopleDirectoryResult {
+  const groupMap = new Map<
+    string,
+    {
+      key: string;
+      profile: PersonProfile | null;
+      aliases: Set<string>;
+      txs: AuditTransaction[];
+      categoryCounts: Map<string, number>;
+      sources: Set<'pdf' | 'gmail'>;
+    }
+  >();
+
+  // Seed empty saved profiles so user-added contacts/aliases appear immediately
+  for (const profile of peopleProfiles) {
+    const key = `profile:${profile.id}`;
+    groupMap.set(key, {
+      key,
+      profile,
+      aliases: new Set(profile.aliases.map((a) => a.trim()).filter(Boolean)),
+      txs: [],
+      categoryCounts: new Map(),
+      sources: new Set(),
+    });
+  }
+
+  for (const tx of transactions) {
+    const rawName = (tx.merchant || tx.description || 'Unknown').trim();
+    const matchedProfile = findMatchingProfileForTx(tx, peopleProfiles);
+    const key = matchedProfile
+      ? `profile:${matchedProfile.id}`
+      : `auto:${canonicalMerchantKey(rawName)}`;
+
+    let bucket = groupMap.get(key);
+    if (!bucket) {
+      bucket = {
+        key,
+        profile: matchedProfile,
+        aliases: new Set(),
+        txs: [],
+        categoryCounts: new Map(),
+        sources: new Set(),
+      };
+      groupMap.set(key, bucket);
+    }
+
+    if (rawName) bucket.aliases.add(rawName);
+    bucket.txs.push(tx);
+    bucket.sources.add(tx.source);
+    bucket.categoryCounts.set(
+      tx.category,
+      (bucket.categoryCounts.get(tx.category) ?? 0) + 1
+    );
+  }
+
+  const entries: PeopleDirectoryEntry[] = [];
+  for (const bucket of groupMap.values()) {
+    const aliasArr = Array.from(bucket.aliases).sort((a, b) => a.localeCompare(b));
+    const displayName = bucket.profile
+      ? bucket.profile.displayName
+      : toTitleCaseIfAllCaps(
+          normalizeMerchantLabel(aliasArr[0] || 'Unknown') || aliasArr[0] || 'Unknown'
+        );
+
+    const sortedTxs = [...bucket.txs].sort((a, b) => b.date.localeCompare(a.date));
+    let totalSent = 0;
+    let sentCount = 0;
+    let totalReceived = 0;
+    let receivedCount = 0;
+    let selfTransfersCount = 0;
+    let selfTransfersTotal = 0;
+    let firstDate: string | null = null;
+    let lastDate: string | null = null;
+    const yearMap = new Map<
+      string,
+      {
+        sent: number;
+        sentCount: number;
+        received: number;
+        receivedCount: number;
+        count: number;
+      }
+    >();
+
+    for (const tx of sortedTxs) {
+      if (tx.isSelfTransfer) {
+        selfTransfersCount += 1;
+        if (tx.type === 'debit') selfTransfersTotal += tx.amount;
+        continue;
+      }
+      const year = /^\d{4}/.test(tx.date) ? tx.date.slice(0, 4) : 'Unknown';
+      const prev = yearMap.get(year) ?? {
+        sent: 0,
+        sentCount: 0,
+        received: 0,
+        receivedCount: 0,
+        count: 0,
+      };
+      if (tx.type === 'debit') {
+        totalSent += tx.amount;
+        sentCount += 1;
+        prev.sent += tx.amount;
+        prev.sentCount += 1;
+      } else {
+        totalReceived += tx.amount;
+        receivedCount += 1;
+        prev.received += tx.amount;
+        prev.receivedCount += 1;
+      }
+      prev.count += 1;
+      yearMap.set(year, prev);
+      if (!firstDate || tx.date < firstDate) firstDate = tx.date;
+      if (!lastDate || tx.date > lastDate) lastDate = tx.date;
+    }
+
+    const { identicalGroups, identicalTransferCount, sameDayIdenticalCount } =
+      computeIdenticalGroups(sortedTxs);
+
+    const primaryCategory =
+      Array.from(bucket.categoryCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ??
+      'Transfers & Remittance';
+
+    const byYear = Array.from(yearMap.entries())
+      .map(([year, stats]) => ({ year, ...stats }))
+      .sort((a, b) => b.year.localeCompare(a.year));
+
+    const isPerson = classifyIsPerson(displayName, aliasArr, sortedTxs, bucket.profile);
+
+    entries.push({
+      key: bucket.key,
+      profileId: bucket.profile?.id ?? null,
+      displayName,
+      aliases: aliasArr,
+      relationship: bucket.profile?.relationship ?? null,
+      notes: bucket.profile?.notes ?? '',
+      isPerson,
+      isMerged: Boolean(bucket.profile && aliasArr.length >= 2),
+      totalSent,
+      sentCount,
+      totalReceived,
+      receivedCount,
+      netSent: totalSent - totalReceived,
+      averageSent: sentCount > 0 ? totalSent / sentCount : 0,
+      selfTransfersCount,
+      selfTransfersTotal,
+      totalTxCount: sortedTxs.length,
+      firstDate,
+      lastDate,
+      primaryCategory,
+      sources: Array.from(bucket.sources),
+      identicalTransferCount,
+      sameDayIdenticalCount,
+      identicalGroups,
+      byYear,
+      matchingTransactions: sortedTxs,
+    });
+  }
+
+  entries.sort(
+    (a, b) =>
+      b.totalSent + b.totalReceived - (a.totalSent + a.totalReceived) ||
+      b.totalTxCount - a.totalTxCount ||
+      a.displayName.localeCompare(b.displayName)
+  );
+
+  // Suggest likely duplicate name merges across entries
+  const suggestedMerges: SuggestedMergeGroup[] = [];
+  const usedPairs = new Set<string>();
+  const genericStop = new Set([
+    'transfer', 'payment', 'store', 'shop', 'online', 'mobile', 'bank', 'card',
+    'pos', 'web', 'nip', 'debit', 'credit', 'service', 'services', 'account',
+    'lagos', 'abuja', 'nigeria', 'wallet', 'global', 'group',
+  ]);
+
+  const entryMeta = entries.slice(0, 80).map((e) => {
+    const norm = normalizeMerchantLabel(e.displayName).toLowerCase();
+    const tokens = norm
+      .split(/\s+/)
+      .filter((t) => t.length >= 1 && !genericStop.has(t));
+    return { entry: e, norm, tokens };
+  });
+
+  for (let i = 0; i < entryMeta.length; i++) {
+    const a = entryMeta[i];
+    if (a.entry.totalTxCount === 0 || a.tokens.length === 0) continue;
+    for (let j = i + 1; j < entryMeta.length; j++) {
+      const b = entryMeta[j];
+      if (b.entry.totalTxCount === 0 || b.tokens.length === 0) continue;
+      // Don't suggest merging two already-saved separate profiles
+      if (a.entry.profileId && b.entry.profileId) continue;
+
+      const pairId = [a.entry.key, b.entry.key].sort().join('||');
+      if (usedPairs.has(pairId)) continue;
+
+      let reason = '';
+      let confidence: 'high' | 'medium' = 'medium';
+
+      // 1. Close typo match on canonical display names
+      if (
+        a.norm.length >= 6 &&
+        b.norm.length >= 6 &&
+        a.norm !== b.norm &&
+        levenshteinDistance(a.norm, b.norm, 2) <= 2
+      ) {
+        reason = 'Very similar spelling';
+        confidence = 'high';
+      }
+
+      // 2. Same surname (>=4 chars) + matching initial (e.g. "S. Adeyemi" vs "Sarah Adeyemi")
+      if (!reason && a.tokens.length >= 2 && b.tokens.length >= 2) {
+        const longShared = a.tokens.filter(
+          (ta) => ta.length >= 4 && b.tokens.some((tb) => tb === ta)
+        );
+        if (longShared.length >= 1) {
+          const aOther = a.tokens.filter((t) => !longShared.includes(t));
+          const bOther = b.tokens.filter((t) => !longShared.includes(t));
+          const initialMatch = aOther.some((ao) =>
+            bOther.some(
+              (bo) =>
+                (ao.length === 1 && bo.startsWith(ao)) ||
+                (bo.length === 1 && ao.startsWith(bo))
+            )
+          );
+          if (initialMatch) {
+            reason = `Shared name "${longShared[0]}" + matching initial`;
+            confidence = 'high';
+          } else if (longShared.length >= 2) {
+            reason = 'Shared multiple name words';
+            confidence = 'high';
+          } else if (a.entry.isPerson && b.entry.isPerson && longShared[0].length >= 5) {
+            const aFirst = aOther[0] || '';
+            const bFirst = bOther[0] || '';
+            if (
+              aFirst.length >= 4 &&
+              bFirst.length >= 4 &&
+              levenshteinDistance(aFirst, bFirst, 2) <= 2
+            ) {
+              reason = `Shared surname "${longShared[0]}" + similar first name`;
+              confidence = 'medium';
+            }
+          }
+        }
+      }
+
+      // 3. Single strong token subset (e.g. "Grace Olamiju" vs "Grace Olamiju Transfer")
+      if (!reason && (a.tokens.length >= 2 || b.tokens.length >= 2)) {
+        const shorter = a.tokens.length <= b.tokens.length ? a.tokens : b.tokens;
+        const longer = a.tokens.length <= b.tokens.length ? b.tokens : a.tokens;
+        if (
+          shorter.length >= 1 &&
+          shorter.every((s) => s.length >= 4 && longer.includes(s)) &&
+          Math.abs(shorter.length - longer.length) <= 2 &&
+          (a.entry.isPerson === b.entry.isPerson)
+        ) {
+          reason = 'One name is contained in the other';
+          confidence = shorter.length >= 2 ? 'high' : 'medium';
+        }
+      }
+
+      if (reason) {
+        usedPairs.add(pairId);
+        const preferred =
+          a.entry.displayName.length >= b.entry.displayName.length
+            ? a.entry.displayName
+            : b.entry.displayName;
+        suggestedMerges.push({
+          id: pairId,
+          suggestedName: preferred,
+          reason,
+          confidence,
+          entryKeys: [a.entry.key, b.entry.key],
+          entryNames: [a.entry.displayName, b.entry.displayName],
+          combinedTxCount: a.entry.totalTxCount + b.entry.totalTxCount,
+          combinedTotalSent: a.entry.totalSent + b.entry.totalSent,
+        });
+      }
+    }
+  }
+
+  suggestedMerges.sort((a, b) => {
+    if (a.confidence !== b.confidence) return a.confidence === 'high' ? -1 : 1;
+    return b.combinedTotalSent - a.combinedTotalSent;
+  });
+
+  const peopleEntries = entries.filter((e) => e.isPerson);
+  const peopleCount = peopleEntries.length;
+  const merchantsCount = entries.length - peopleCount;
+  const totalSentToPeople = peopleEntries.reduce((s, e) => s + e.totalSent, 0);
+  const totalReceivedFromPeople = peopleEntries.reduce(
+    (s, e) => s + e.totalReceived,
+    0
+  );
+
+  return {
+    entries,
+    peopleCount,
+    merchantsCount,
+    totalSentToPeople,
+    totalReceivedFromPeople,
+    suggestedMerges: suggestedMerges.slice(0, 15),
   };
 }
 
@@ -538,7 +1201,8 @@ export function detectSelfTransfers(
 export function computeAuditMetrics(
   transactions: AuditTransaction[],
   findings: AuditFinding[],
-  documents: StatementDocument[]
+  documents: StatementDocument[],
+  peopleProfiles?: PersonProfile[]
 ): AuditMetricsSummary {
   const primaryCurrency =
     transactions[0]?.currency || documents[0]?.currency || 'NGN';
@@ -566,6 +1230,9 @@ export function computeAuditMetrics(
       isRecurring: boolean;
       isTransfer: boolean;
       lastDate: string;
+      profileId?: string;
+      relationship?: PersonRelationshipTag;
+      aliases: Set<string>;
     }
   >();
   const recurringSeriesMap = new Map<
@@ -593,13 +1260,17 @@ export function computeAuditMetrics(
     }
 
     const rawMerchant = tx.merchant || tx.description;
-    const merchantKey = canonicalMerchantKey(rawMerchant);
-    const displayCandidate = normalizeMerchantLabel(rawMerchant) || rawMerchant;
+    const matchedProfile = findMatchingProfileForTx(tx, peopleProfiles);
+    const merchantKey = matchedProfile
+      ? `profile:${matchedProfile.id}`
+      : canonicalMerchantKey(rawMerchant);
+    const displayCandidate = matchedProfile
+      ? matchedProfile.displayName
+      : normalizeMerchantLabel(rawMerchant) || rawMerchant;
     const isTransfer =
-      tx.category === 'Transfers & Remittance' ||
-      /\b(nip|opay|palmpay|kuda|moniepoint|trf|zelle|venmo|cash app|paypal|transfer|wire|remit|sent to)\b/i.test(
-        `${tx.merchant} ${tx.description}`
-      );
+      matchedProfile?.entityType === 'person'
+        ? true
+        : isTransferTransaction(tx);
 
     if (tx.type === 'credit') {
       totalInflows += tx.amount;
@@ -607,7 +1278,23 @@ export function computeAuditMetrics(
       if (existing) {
         existing.totalReceived += tx.amount;
         existing.count += 1;
+        existing.aliases.add(rawMerchant);
         if (tx.date > existing.lastDate) existing.lastDate = tx.date;
+      } else if (matchedProfile) {
+        merchantMap.set(merchantKey, {
+          displayName: matchedProfile.displayName,
+          total: 0,
+          totalReceived: tx.amount,
+          count: 1,
+          sentCount: 0,
+          category: tx.category,
+          isRecurring: false,
+          isTransfer,
+          lastDate: tx.date,
+          profileId: matchedProfile.id,
+          relationship: matchedProfile.relationship,
+          aliases: new Set([rawMerchant]),
+        });
       }
     } else {
       totalOutflows += tx.amount;
@@ -617,7 +1304,7 @@ export function computeAuditMetrics(
       if (tx.isRecurring) {
         recurringTotal += tx.amount;
         const series = recurringSeriesMap.get(merchantKey) ?? {
-          displayName: rawMerchant,
+          displayName: matchedProfile ? matchedProfile.displayName : rawMerchant,
           entries: [],
         };
         series.entries.push({
@@ -636,10 +1323,11 @@ export function computeAuditMetrics(
       });
 
       const prevMerch = merchantMap.get(merchantKey) ?? {
-        displayName:
-          isTransfer && rawMerchant === rawMerchant.toUpperCase()
-            ? displayCandidate.replace(/\b\w/g, (c) => c.toUpperCase())
-            : rawMerchant,
+        displayName: matchedProfile
+          ? matchedProfile.displayName
+          : isTransfer && rawMerchant === rawMerchant.toUpperCase()
+          ? displayCandidate.replace(/\b\w/g, (c) => c.toUpperCase())
+          : rawMerchant,
         total: 0,
         totalReceived: 0,
         count: 0,
@@ -648,9 +1336,13 @@ export function computeAuditMetrics(
         isRecurring: false,
         isTransfer,
         lastDate: tx.date,
+        profileId: matchedProfile?.id,
+        relationship: matchedProfile?.relationship,
+        aliases: new Set<string>(),
       };
+      prevMerch.aliases.add(rawMerchant);
       merchantMap.set(merchantKey, {
-        displayName: prevMerch.displayName,
+        displayName: matchedProfile ? matchedProfile.displayName : prevMerch.displayName,
         total: prevMerch.total + tx.amount,
         totalReceived: prevMerch.totalReceived,
         count: prevMerch.count + 1,
@@ -659,6 +1351,9 @@ export function computeAuditMetrics(
         isRecurring: prevMerch.isRecurring || Boolean(tx.isRecurring),
         isTransfer: prevMerch.isTransfer || isTransfer,
         lastDate: tx.date > prevMerch.lastDate ? tx.date : prevMerch.lastDate,
+        profileId: prevMerch.profileId ?? matchedProfile?.id,
+        relationship: prevMerch.relationship ?? matchedProfile?.relationship,
+        aliases: prevMerch.aliases,
       });
     }
 
@@ -720,6 +1415,10 @@ export function computeAuditMetrics(
       isRecurring: stats.isRecurring,
       isTransfer: stats.isTransfer,
       lastDate: stats.lastDate,
+      profileId: stats.profileId,
+      relationship: stats.relationship,
+      isMerged: Boolean(stats.profileId && stats.aliases.size >= 2),
+      aliasCount: stats.aliases.size,
     }))
     .sort((a, b) => b.total - a.total);
 

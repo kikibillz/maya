@@ -100,6 +100,26 @@ export interface AuditDataset {
   findings: AuditFinding[];
 }
 
+export type PersonRelationshipTag =
+  | 'family'
+  | 'friend'
+  | 'contractor'
+  | 'landlord'
+  | 'client'
+  | 'business'
+  | 'loan'
+  | 'other';
+
+export interface PersonProfile {
+  id: string;
+  displayName: string;
+  aliases: string[];
+  relationship: PersonRelationshipTag;
+  notes?: string;
+  entityType?: 'person' | 'merchant';
+  createdAt: string;
+}
+
 export interface AnalystInquiryMessage {
   id: string;
   role: 'user' | 'analyst';

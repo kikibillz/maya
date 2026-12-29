@@ -29,11 +29,13 @@ import {
   Bell,
   BellOff,
   Play,
+  Users,
 } from 'lucide-react';
 import type {
   AuditFinding,
   AuditTransaction,
   BudgetPreferences,
+  PersonProfile,
   StatementDocument,
   TransactionCategory,
 } from '../types/audit';
@@ -68,6 +70,7 @@ interface OverviewViewProps {
   documents: StatementDocument[];
   findings: AuditFinding[];
   transactions: AuditTransaction[];
+  peopleProfiles?: PersonProfile[];
   availableYears: string[];
   selectedYear: string;
   onSelectYear: (year: string) => void;
@@ -77,6 +80,7 @@ interface OverviewViewProps {
   coachPersona?: BitmojiPersonaId;
   onSelectCategory: (category: TransactionCategory) => void;
   onSearchRecipientInLedger: (query: string) => void;
+  onOpenPeopleDirectory?: (query?: string) => void;
   onInspectFinding: (finding: AuditFinding) => void;
   onOpenFindingsTab: () => void;
   onOpenLedgerTab: () => void;
@@ -106,6 +110,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   documents,
   findings,
   transactions,
+  peopleProfiles,
   availableYears,
   selectedYear,
   onSelectYear,
@@ -115,6 +120,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   coachPersona = 'maya',
   onSelectCategory,
   onSearchRecipientInLedger,
+  onOpenPeopleDirectory,
   onInspectFinding,
   onOpenFindingsTab,
   onOpenLedgerTab,
@@ -141,8 +147,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     BITMOJI_PERSONAS.find((p) => p.id === coachPersona) ?? BITMOJI_PERSONAS[0];
 
   const recipientSummary = useMemo(
-    () => computeRecipientBreakdown(transactions, recipientQuery),
-    [transactions, recipientQuery]
+    () =>
+      computeRecipientBreakdown(transactions, recipientQuery, peopleProfiles),
+    [transactions, recipientQuery, peopleProfiles]
   );
 
   const paydayBudgets = useMemo(
@@ -1656,26 +1663,38 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </div>
           </div>
 
-          <div className="relative w-full lg:w-[360px]">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              value={recipientQuery}
-              onChange={(e) => setRecipientQuery(e.target.value)}
-              placeholder="Search who you sent money to (e.g. Sarah, Grace)..."
-              aria-label="Search recipient or merchant total sent"
-              className="h-10 w-full rounded-xl border border-slate-200 bg-slate-50/70 pl-9 pr-9 text-xs text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-            />
-            {recipientQuery && (
+          <div className="flex flex-wrap items-center gap-2 lg:flex-nowrap">
+            {onOpenPeopleDirectory && (
               <button
                 type="button"
-                onClick={() => setRecipientQuery('')}
-                aria-label="Clear recipient search"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                onClick={() => onOpenPeopleDirectory(recipientQuery.trim() || undefined)}
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:border-blue-300 hover:bg-blue-50/40 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-700 dark:hover:text-blue-300 whitespace-nowrap shrink-0"
               >
-                <X className="h-3.5 w-3.5" />
+                <Users className="h-3.5 w-3.5" />
+                Manage People &amp; Merge Names
               </button>
             )}
+            <div className="relative w-full lg:w-[320px]">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={recipientQuery}
+                onChange={(e) => setRecipientQuery(e.target.value)}
+                placeholder="Search who you sent money to (e.g. Sarah, S. Adeyemi)..."
+                aria-label="Search recipient or merchant total sent"
+                className="h-10 w-full rounded-xl border border-slate-200 bg-slate-50/70 pl-9 pr-9 text-xs text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              />
+              {recipientQuery && (
+                <button
+                  type="button"
+                  onClick={() => setRecipientQuery('')}
+                  aria-label="Clear recipient search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
@@ -1711,7 +1730,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       {formatCurrency(item.total, cur)}
                     </p>
                     <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
-                      {item.isTransfer ? 'Transfer / Person' : item.category} · Last {item.lastDate}
+                      {item.relationship
+                        ? item.relationship.charAt(0).toUpperCase() +
+                          item.relationship.slice(1)
+                        : item.isTransfer
+                        ? 'Transfer / Person'
+                        : item.category}
+                      {item.isMerged && item.aliasCount
+                        ? ` · ${item.aliasCount} names`
+                        : ''}{' '}
+                      · Last {item.lastDate}
                     </p>
                   </button>
                 ))}
@@ -1724,6 +1752,29 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
         ) : (
           <div className="mt-4 flex flex-col gap-4">
+            {(recipientSummary.matchedProfile ||
+              recipientSummary.expandedAliases.length > 1 ||
+              recipientSummary.selfTransfersExcludedCount > 0) && (
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                {recipientSummary.matchedProfile && (
+                  <span className="inline-flex items-center rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700 dark:border-indigo-900/60 dark:bg-indigo-950/50 dark:text-indigo-300">
+                    Contact: {recipientSummary.matchedProfile.displayName} (
+                    {recipientSummary.matchedProfile.relationship})
+                  </span>
+                )}
+                {recipientSummary.expandedAliases.length > 1 && (
+                  <span className="inline-flex items-center rounded-md bg-blue-50 px-2 py-0.5 font-medium text-blue-700 dark:bg-blue-950/50 dark:text-blue-300">
+                    Combined {recipientSummary.expandedAliases.length} name variations
+                  </span>
+                )}
+                {recipientSummary.selfTransfersExcludedCount > 0 && (
+                  <span className="text-slate-500 dark:text-slate-400">
+                    Excluded {recipientSummary.selfTransfersExcludedCount} self-transfer
+                    {recipientSummary.selfTransfersExcludedCount === 1 ? '' : 's'}
+                  </span>
+                )}
+              </div>
+            )}
             {/* Instant Total Sent & Frequency Summary Row */}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-800/40">

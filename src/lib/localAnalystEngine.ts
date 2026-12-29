@@ -2,6 +2,7 @@ import {
   computeFinancialHealthAndRunway,
   computeMonthlySpikeDigest,
   computePaydayAndBudgets,
+  computeRecipientBreakdown,
   computeTaxSummary,
   formatCurrency,
   type AuditMetricsSummary,
@@ -10,6 +11,7 @@ import type {
   AuditFinding,
   AuditTransaction,
   BudgetPreferences,
+  PersonProfile,
   StatementDocument,
 } from '../types/audit';
 
@@ -20,9 +22,17 @@ export function answerAnalystQuestionLocally(params: {
   findings: AuditFinding[];
   transactions: AuditTransaction[];
   budgetPrefs: BudgetPreferences;
+  peopleProfiles?: PersonProfile[];
 }): string {
-  const { question, metrics, documents, findings, transactions, budgetPrefs } =
-    params;
+  const {
+    question,
+    metrics,
+    documents,
+    findings,
+    transactions,
+    budgetPrefs,
+    peopleProfiles,
+  } = params;
   const q = question.trim().toLowerCase();
   const cur = metrics.primaryCurrency;
   const fmt = (n: number) => formatCurrency(n, cur);
@@ -171,64 +181,91 @@ export function answerAnalystQuestionLocally(params: {
     ].join('\n\n');
   }
 
-  // 5. Recipient / merchant keyword search inside the question
-  const keywords = q
+  // 5. Recipient / person / merchant fuzzy & alias-aware lookup (including receipts)
+  const stopWords = new Set([
+    'how', 'much', 'did', 'i', 'spend', 'spent', 'send', 'sent', 'pay', 'paid',
+    'give', 'gave', 'transfer', 'transferred', 'receive', 'received', 'from',
+    'what', 'who', 'was', 'were', 'the', 'and', 'for', 'with', 'total', 'show',
+    'me', 'tell', 'about', 'all', 'transactions', 'money', 'to', 'in', 'on', 'of',
+    'times', 'many', 'find', 'search', 'lookup', 'history', 'breakdown', 'my',
+  ]);
+  const queryWords = q
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter(
-      (w) =>
-        w.length >= 3 &&
-        ![
-          'how',
-          'much',
-          'did',
-          'spend',
-          'spent',
-          'send',
-          'sent',
-          'what',
-          'who',
-          'was',
-          'the',
-          'and',
-          'for',
-          'with',
-          'total',
-          'show',
-          'tell',
-          'about',
-          'all',
-          'transactions',
-          'money',
-        ].includes(w)
-    );
+    .filter((w) => w.length >= 2 && !stopWords.has(w));
 
-  if (keywords.length > 0) {
-    const matches = transactions.filter((t) => {
-      const hay = `${t.merchant} ${t.description} ${t.category}`.toLowerCase();
-      return keywords.some((kw) => hay.includes(kw));
-    });
-    if (matches.length > 0) {
-      const debits = matches
-        .filter((m) => m.type === 'debit' && !m.isSelfTransfer)
-        .reduce((s, m) => s + m.amount, 0);
-      const credits = matches
-        .filter((m) => m.type === 'credit' && !m.isSelfTransfer)
-        .reduce((s, m) => s + m.amount, 0);
-      return [
-        `Found ${matches.length} matching transaction${
-          matches.length === 1 ? '' : 's'
-        }:`,
-        `• Total debits: ${fmt(debits)} · Total credits: ${fmt(credits)}`,
-        ...matches
+  if (queryWords.length > 0) {
+    const phrase = queryWords.join(' ');
+    const breakdown = computeRecipientBreakdown(
+      transactions,
+      phrase,
+      peopleProfiles
+    );
+    if (breakdown.matchingTransactions.length > 0) {
+      const profileNote = breakdown.matchedProfile
+        ? ` (Merged contact: ${breakdown.matchedProfile.displayName} · ${breakdown.expandedAliases.length} name${
+            breakdown.expandedAliases.length === 1 ? '' : 's'
+          })`
+        : breakdown.expandedAliases.length > 1
+        ? ` (Matched ${breakdown.expandedAliases.length} variations: ${breakdown.expandedAliases
+            .slice(0, 3)
+            .join(', ')})`
+        : '';
+
+      const lines = [
+        `Found ${breakdown.matchingTransactions.length} matching transaction${
+          breakdown.matchingTransactions.length === 1 ? '' : 's'
+        } for "${phrase}"${profileNote}:`,
+        `• Sent out: ${fmt(breakdown.totalSent)} (${breakdown.sentCount}× · avg ${fmt(
+          breakdown.averageSent
+        )}) · Received back: ${fmt(breakdown.totalReceived)} (${
+          breakdown.receivedCount
+        }×) · Net: ${fmt(breakdown.netSent)}`,
+      ];
+
+      if (breakdown.selfTransfersExcludedCount > 0) {
+        lines.push(
+          `• Excluded ${breakdown.selfTransfersExcludedCount} self/internal transfer${
+            breakdown.selfTransfersExcludedCount === 1 ? '' : 's'
+          } (${fmt(breakdown.selfTransfersExcludedTotal)}) from totals.`
+        );
+      }
+
+      if (breakdown.byYear.length > 1) {
+        lines.push(
+          `• By year: ${breakdown.byYear
+            .map((y) => `${y.year}: ${fmt(y.sent)} sent (${y.sentCount}×)`)
+            .join(' · ')}`
+        );
+      }
+
+      if (breakdown.identicalGroups.length > 0) {
+        lines.push(
+          `• Identical-amount transfers: ${breakdown.identicalGroups
+            .slice(0, 2)
+            .map(
+              (g) =>
+                `${fmt(g.amount)} × ${g.count}${
+                  g.sameDayCount >= 2 ? ` (${g.sameDayCount} same-day)` : ''
+                }`
+            )
+            .join(', ')}`
+        );
+      }
+
+      lines.push(
+        ...breakdown.matchingTransactions
           .slice(0, 6)
           .map(
             (m) =>
               `• ${m.date} — ${m.merchant}: ${
                 m.type === 'credit' ? '+' : '-'
-              }${fmt(m.amount)} (${m.category})`
-          ),
-      ].join('\n');
+              }${fmt(m.amount)} (${m.category}${
+                m.isSelfTransfer ? ' · self-transfer' : ''
+              }${m.matchedReceipt ? ' · receipt matched' : ''})`
+          )
+      );
+      return lines.join('\n');
     }
   }
 
@@ -240,7 +277,11 @@ export function answerAnalystQuestionLocally(params: {
     } (${transactions.length} transactions):`,
     `• Total Inflows: ${fmt(metrics.totalInflows)}`,
     `• Total Outflows: ${fmt(metrics.totalOutflows)}`,
-    `• Net Cashflow: ${fmt(metrics.netCashflow)} (Savings Rate: ${metrics.savingsRatePct}%)`,
+    `• Net Cashflow: ${fmt(metrics.netCashflow)} (Savings Rate: ${
+      metrics.savingsRatePct !== null
+        ? `${metrics.savingsRatePct.toFixed(1)}%`
+        : 'N/A'
+    })`,
     `• Bank Fees & Levies: ${fmt(metrics.totalFees)} · Open Findings: ${
       findings.length
     }`,

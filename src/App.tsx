@@ -20,6 +20,7 @@ import {
   Download,
   FolderUp,
   SlidersHorizontal,
+  Users,
 } from 'lucide-react';
 import {
   computeAuditMetrics,
@@ -36,9 +37,11 @@ import {
   clearTempAuditSession,
   exportWorkspaceBackupToFile,
   loadBudgetPreferences,
+  loadPeopleProfiles,
   loadTempAuditSession,
   parseWorkspaceBackupFile,
   saveBudgetPreferences,
+  savePeopleProfiles,
   saveTempAuditSession,
   type PersistedTab,
 } from './lib/tempSessionStorage';
@@ -46,6 +49,8 @@ import type {
   AuditDataset,
   AuditFinding,
   BudgetPreferences,
+  PersonProfile,
+  PersonRelationshipTag,
   ReviewStatus,
   StatementDocument,
   TaxTag,
@@ -55,6 +60,7 @@ import { IntakePanel } from './components/IntakePanel';
 import { OverviewView } from './components/OverviewView';
 import { FindingsView } from './components/FindingsView';
 import { LedgerView } from './components/LedgerView';
+import { PeopleDirectoryView } from './components/PeopleDirectoryView';
 import { AnalystInquiryView } from './components/AnalystInquiryView';
 import { MoneyWrappedModal } from './components/MoneyWrappedModal';
 import { AdminAnalyticsView } from './components/AdminAnalyticsView';
@@ -82,6 +88,7 @@ type NavTab = PersistedTab;
 const TAB_LABELS: Record<NavTab, string> = {
   overview: 'Money Pulse',
   findings: 'Review Queue',
+  people: 'People',
   ledger: 'Activity',
   intake: 'Upload & Emails',
   inquiry: 'Ask Analyst',
@@ -129,6 +136,10 @@ export default function App() {
   const [budgetPrefs, setBudgetPrefs] = useState<BudgetPreferences>(() =>
     loadBudgetPreferences()
   );
+  const [peopleProfiles, setPeopleProfiles] = useState<PersonProfile[]>(() =>
+    loadPeopleProfiles()
+  );
+  const [peopleSearchQuery, setPeopleSearchQuery] = useState<string>('');
 
   // Operation state
   const [isUploadingStatement, setIsUploadingStatement] = useState(false);
@@ -216,6 +227,10 @@ export default function App() {
     saveBudgetPreferences(budgetPrefs);
   }, [budgetPrefs]);
 
+  useEffect(() => {
+    savePeopleProfiles(peopleProfiles);
+  }, [peopleProfiles]);
+
   const availableYears = useMemo(
     () => extractAvailableYears(dataset.transactions),
     [dataset.transactions]
@@ -254,9 +269,15 @@ export default function App() {
       computeAuditMetrics(
         yearFilteredTransactions,
         yearFilteredFindings,
-        yearFilteredDocuments
+        yearFilteredDocuments,
+        peopleProfiles
       ),
-    [yearFilteredTransactions, yearFilteredFindings, yearFilteredDocuments]
+    [
+      yearFilteredTransactions,
+      yearFilteredFindings,
+      yearFilteredDocuments,
+      peopleProfiles,
+    ]
   );
 
   const isSampleActive = useMemo(
@@ -487,6 +508,101 @@ export default function App() {
     setActiveTab('overview');
   };
 
+  const handleSavePersonProfile = (input: {
+    id?: string;
+    displayName: string;
+    aliases: string[];
+    relationship: PersonRelationshipTag;
+    notes?: string;
+    entityType?: 'person' | 'merchant';
+  }) => {
+    const cleanAliases = Array.from(
+      new Set(input.aliases.map((a) => a.trim()).filter(Boolean))
+    );
+    setPeopleProfiles((prev) => {
+      if (input.id && prev.some((p) => p.id === input.id)) {
+        return prev.map((p) =>
+          p.id === input.id
+            ? {
+                ...p,
+                displayName: input.displayName.trim(),
+                aliases: cleanAliases,
+                relationship: input.relationship,
+                notes: input.notes,
+                entityType: input.entityType ?? p.entityType,
+              }
+            : p
+        );
+      }
+      const next: PersonProfile = {
+        id: input.id || `person-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        displayName: input.displayName.trim(),
+        aliases: cleanAliases,
+        relationship: input.relationship,
+        notes: input.notes,
+        entityType: input.entityType,
+        createdAt: new Date().toISOString(),
+      };
+      return [next, ...prev];
+    });
+  };
+
+  const handleMergePersonEntries = (params: {
+    displayName: string;
+    aliases: string[];
+    relationship: PersonRelationshipTag;
+    notes?: string;
+    entityType?: 'person' | 'merchant';
+    existingProfileIds: string[];
+  }) => {
+    const cleanAliases = Array.from(
+      new Set(params.aliases.map((a) => a.trim()).filter(Boolean))
+    );
+    const keepId =
+      params.existingProfileIds[0] ||
+      `person-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const removeIds = new Set(params.existingProfileIds.slice(1));
+
+    setPeopleProfiles((prev) => {
+      const remaining = prev.filter((p) => !removeIds.has(p.id));
+      const existing = remaining.find((p) => p.id === keepId);
+      const mergedProfile: PersonProfile = {
+        id: keepId,
+        displayName: params.displayName.trim(),
+        aliases: cleanAliases,
+        relationship: params.relationship,
+        notes: params.notes,
+        entityType: params.entityType,
+        createdAt: existing?.createdAt ?? new Date().toISOString(),
+      };
+      if (existing) {
+        return remaining.map((p) => (p.id === keepId ? mergedProfile : p));
+      }
+      return [mergedProfile, ...remaining];
+    });
+    setSessionNotice(`Merged ${cleanAliases.length} name variations under "${params.displayName.trim()}".`);
+  };
+
+  const handleSplitPersonAlias = (profileId: string, aliasToRemove: string) => {
+    setPeopleProfiles((prev) =>
+      prev.flatMap((p) => {
+        if (p.id !== profileId) return [p];
+        const nextAliases = p.aliases.filter((a) => a !== aliasToRemove);
+        if (nextAliases.length === 0) return [];
+        return [{ ...p, aliases: nextAliases }];
+      })
+    );
+  };
+
+  const handleDeletePersonProfile = (profileId: string) => {
+    setPeopleProfiles((prev) => prev.filter((p) => p.id !== profileId));
+  };
+
+  const handleOpenPeopleDirectory = (query?: string) => {
+    setPeopleSearchQuery(query ?? '');
+    setActiveTab('people');
+  };
+
   const handleExportWorkspaceBackup = () => {
     if (!hasData) return;
     exportWorkspaceBackupToFile({
@@ -494,6 +610,7 @@ export default function App() {
       budgetPrefs,
       selectedYear,
       coachPersona,
+      peopleProfiles,
     });
     void trackAppEvent('backup_exported', activeTab).catch(() => {});
     setSessionNotice('Workspace backup downloaded. Import this file on any device to continue.');
@@ -510,9 +627,13 @@ export default function App() {
       if (restored.coachPersona) {
         setCoachPersona(restored.coachPersona);
       }
+      if (restored.peopleProfiles) {
+        setPeopleProfiles(restored.peopleProfiles);
+      }
       setHighlightedTxIds(null);
       setLedgerCategoryFilter('All');
       setLedgerSearchQuery('');
+      setPeopleSearchQuery('');
       setIsMobileSessionOpen(false);
       setActiveTab('overview');
       setSessionNotice(
@@ -574,6 +695,13 @@ export default function App() {
       shortLabel: 'Review',
       icon: <ShieldAlert className="h-4 w-4" />,
       count: metrics.pendingReviewCount || yearFilteredFindings.length || undefined,
+    },
+    {
+      id: 'people',
+      label: 'People Directory',
+      shortLabel: 'People',
+      icon: <Users className="h-4 w-4" />,
+      count: peopleProfiles.length || undefined,
     },
     {
       id: 'ledger',
@@ -1109,6 +1237,7 @@ export default function App() {
                     documents={yearFilteredDocuments}
                     findings={yearFilteredFindings}
                     transactions={yearFilteredTransactions}
+                    peopleProfiles={peopleProfiles}
                     availableYears={availableYears}
                     selectedYear={selectedYear}
                     onSelectYear={setSelectedYear}
@@ -1118,6 +1247,7 @@ export default function App() {
                     coachPersona={coachPersona}
                     onSelectCategory={handleSelectCategoryFromOverview}
                     onSearchRecipientInLedger={handleSearchRecipientInLedger}
+                    onOpenPeopleDirectory={handleOpenPeopleDirectory}
                     onInspectFinding={handleInspectFinding}
                     onOpenFindingsTab={() => setActiveTab('findings')}
                     onOpenLedgerTab={() => setActiveTab('ledger')}
@@ -1171,9 +1301,26 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'people' && (
+            <PeopleDirectoryView
+              transactions={yearFilteredTransactions}
+              peopleProfiles={peopleProfiles}
+              primaryCurrency={metrics.primaryCurrency}
+              selectedYear={selectedYear}
+              privacyBlurred={privacyBlurred}
+              initialSearchQuery={peopleSearchQuery}
+              onSaveProfile={handleSavePersonProfile}
+              onMergeEntries={handleMergePersonEntries}
+              onSplitAlias={handleSplitPersonAlias}
+              onDeleteProfile={handleDeletePersonProfile}
+              onOpenInLedger={handleSearchRecipientInLedger}
+            />
+          )}
+
           {activeTab === 'ledger' && (
             <LedgerView
               transactions={yearFilteredTransactions}
+              peopleProfiles={peopleProfiles}
               initialCategoryFilter={ledgerCategoryFilter}
               initialSearchQuery={ledgerSearchQuery}
               availableYears={availableYears}
@@ -1196,6 +1343,7 @@ export default function App() {
               findings={yearFilteredFindings}
               transactions={yearFilteredTransactions}
               budgetPrefs={budgetPrefs}
+              peopleProfiles={peopleProfiles}
               coachPersona={coachPersona}
               onQuestionAsked={() =>
                 void trackAppEvent('analyst_ask', 'inquiry').catch(() => {})
@@ -1208,7 +1356,7 @@ export default function App() {
       {/* Mobile Fixed Bottom Tab Bar (Thumb Zone) */}
       <nav
         aria-label="Mobile Navigation"
-        className="fixed bottom-0 left-0 right-0 z-40 grid h-12 grid-cols-5 items-center border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md lg:hidden dark:border-slate-800 dark:bg-slate-900/95"
+        className="fixed bottom-0 left-0 right-0 z-40 grid h-12 grid-cols-6 items-center border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md lg:hidden dark:border-slate-800 dark:bg-slate-900/95"
       >
         {navItems.map((item) => {
           const isActive = activeTab === item.id;

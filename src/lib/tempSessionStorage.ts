@@ -1,6 +1,6 @@
-import type { AuditDataset, BudgetPreferences } from '../types/audit';
+import type { AuditDataset, BudgetPreferences, PersonProfile } from '../types/audit';
 
-export type PersistedTab = 'overview' | 'findings' | 'ledger' | 'intake' | 'inquiry';
+export type PersistedTab = 'overview' | 'findings' | 'people' | 'ledger' | 'intake' | 'inquiry';
 
 export interface TempAuditSession {
   dataset: AuditDataset;
@@ -13,6 +13,7 @@ export interface TempAuditSession {
 const STORAGE_KEY = 'meridian-temp-audit-session-v1';
 const ANALYST_CHAT_KEY = 'meridian-temp-analyst-chat-v1';
 const BUDGET_PREFS_KEY = 'meridian-temp-budget-prefs-v1';
+const PEOPLE_PROFILES_KEY = 'meridian-temp-people-profiles-v1';
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 export const DEFAULT_BUDGET_PREFERENCES: BudgetPreferences = {
@@ -107,6 +108,7 @@ export function loadTempAuditSession(): TempAuditSession | null {
     const validTabs: PersistedTab[] = [
       'overview',
       'findings',
+      'people',
       'ledger',
       'intake',
       'inquiry',
@@ -222,6 +224,75 @@ export function saveBudgetPreferences(prefs: BudgetPreferences): void {
   writeRawToStorage(BUDGET_PREFS_KEY, JSON.stringify(prefs));
 }
 
+function sanitizePeopleProfiles(val: unknown): PersonProfile[] {
+  if (!Array.isArray(val)) return [];
+  const validRelationships = new Set([
+    'family',
+    'friend',
+    'contractor',
+    'landlord',
+    'client',
+    'business',
+    'loan',
+    'other',
+  ]);
+  const results: PersonProfile[] = [];
+  for (const item of val) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<PersonProfile>;
+    if (typeof obj.id !== 'string' || !obj.id.trim()) continue;
+    if (typeof obj.displayName !== 'string' || !obj.displayName.trim()) continue;
+    const aliases = Array.isArray(obj.aliases)
+      ? Array.from(
+          new Set(
+            obj.aliases
+              .filter((a): a is string => typeof a === 'string')
+              .map((a) => a.trim())
+              .filter(Boolean)
+          )
+        )
+      : [];
+    const relationship = validRelationships.has(String(obj.relationship))
+      ? (obj.relationship as PersonProfile['relationship'])
+      : 'other';
+    results.push({
+      id: obj.id.trim(),
+      displayName: obj.displayName.trim(),
+      aliases,
+      relationship,
+      notes: typeof obj.notes === 'string' && obj.notes.trim() ? obj.notes.trim() : undefined,
+      entityType: obj.entityType === 'merchant' || obj.entityType === 'person' ? obj.entityType : undefined,
+      createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : new Date().toISOString(),
+    });
+  }
+  return results;
+}
+
+export function loadPeopleProfiles(): PersonProfile[] {
+  if (typeof window === 'undefined') return [];
+  const raw = readRawFromStorage(PEOPLE_PROFILES_KEY);
+  if (!raw) return [];
+  try {
+    return sanitizePeopleProfiles(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+export function savePeopleProfiles(profiles: PersonProfile[]): void {
+  if (typeof window === 'undefined') return;
+  if (profiles.length === 0) {
+    try {
+      window.localStorage.removeItem(PEOPLE_PROFILES_KEY);
+      window.sessionStorage.removeItem(PEOPLE_PROFILES_KEY);
+    } catch {
+      // Ignore
+    }
+    return;
+  }
+  writeRawToStorage(PEOPLE_PROFILES_KEY, JSON.stringify(profiles));
+}
+
 export function loadTempAnalystChat<T>(): T[] {
   if (typeof window === 'undefined') return [];
   const raw = readRawFromStorage(ANALYST_CHAT_KEY);
@@ -281,23 +352,26 @@ export interface WorkspaceBackupPayload {
   coachPersona?: 'maya' | 'leo' | 'claire';
   dataset: AuditDataset;
   budgetPrefs: BudgetPreferences;
+  peopleProfiles?: PersonProfile[];
 }
 
 export function exportWorkspaceBackupToFile(params: {
   dataset: AuditDataset;
   budgetPrefs: BudgetPreferences;
+  peopleProfiles?: PersonProfile[];
   selectedYear: string;
   coachPersona: 'maya' | 'leo' | 'claire';
 }): void {
   if (typeof window === 'undefined') return;
   const payload: WorkspaceBackupPayload = {
     format: 'meridian-audit-workspace',
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     selectedYear: params.selectedYear,
     coachPersona: params.coachPersona,
     dataset: params.dataset,
     budgetPrefs: params.budgetPrefs,
+    peopleProfiles: params.peopleProfiles ?? [],
   };
   const json = JSON.stringify(payload, null, 2);
   const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
@@ -315,6 +389,7 @@ export function exportWorkspaceBackupToFile(params: {
 export function parseWorkspaceBackupFile(rawText: string): {
   dataset: AuditDataset;
   budgetPrefs: BudgetPreferences;
+  peopleProfiles: PersonProfile[];
   selectedYear: string;
   coachPersona?: 'maya' | 'leo' | 'claire';
 } {
@@ -391,6 +466,7 @@ export function parseWorkspaceBackupFile(rawText: string): {
   return {
     dataset: obj.dataset,
     budgetPrefs: mergedPrefs,
+    peopleProfiles: sanitizePeopleProfiles(obj.peopleProfiles),
     selectedYear:
       typeof obj.selectedYear === 'string' && obj.selectedYear
         ? obj.selectedYear

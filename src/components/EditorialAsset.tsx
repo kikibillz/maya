@@ -1,11 +1,16 @@
 import React, { useState } from 'react';
+import heroAuditDeskImg from '../assets/images/hero_audit_desk_1796737979642.jpg';
+import bitmojiWelcomeImg from '../assets/images/bitmoji_coach_welcome_1796737979402.jpg';
+import bitmojiDetectiveImg from '../assets/images/bitmoji_detective_alert_1796737980213.jpg';
+import bitmojiCelebrateImg from '../assets/images/bitmoji_celebrate_saved_1796737980776.jpg';
+import gmailReceiptsImg from '../assets/images/illustration_gmail_receipts_1796737981384.jpg';
 
 export const GENERATED_ASSETS = {
-  heroAuditDesk: '/src/assets/images/hero_audit_desk_1796737979642.jpg',
-  bitmojiWelcome: '/src/assets/images/bitmoji_coach_welcome_1796737979402.jpg',
-  bitmojiDetective: '/src/assets/images/bitmoji_detective_alert_1796737980213.jpg',
-  bitmojiCelebrate: '/src/assets/images/bitmoji_celebrate_saved_1796737980776.jpg',
-  gmailReceipts: '/src/assets/images/illustration_gmail_receipts_1796737981384.jpg',
+  heroAuditDesk: heroAuditDeskImg,
+  bitmojiWelcome: bitmojiWelcomeImg,
+  bitmojiDetective: bitmojiDetectiveImg,
+  bitmojiCelebrate: bitmojiCelebrateImg,
+  gmailReceipts: gmailReceiptsImg,
 } as const;
 
 interface EditorialAssetProps {
@@ -30,7 +35,7 @@ export const EditorialAsset: React.FC<EditorialAssetProps> = ({
       <div
         role="img"
         aria-label={alt}
-        className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-slate-100 via-blue-50 to-emerald-50 p-4 text-center dark:from-slate-800 dark:via-slate-900 dark:to-blue-950"
+        className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#F2F4EE] via-[#EBF5EE] to-[#EEF3FF] p-4 text-center dark:from-[#191C19] dark:via-[#141E17] dark:to-[#161B26]"
       >
         <svg
           width="36"

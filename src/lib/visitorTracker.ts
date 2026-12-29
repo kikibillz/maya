@@ -230,13 +230,50 @@ function getUtcDayKey(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function isNotFoundFirestoreError(err: unknown): boolean {
+const VISITOR_DOC_INIT_PREFIX = 'meridian_fs_vis_init:';
+const DAILY_DOC_INIT_PREFIX = 'meridian_fs_day_init:';
+let firestoreWriteQueue: Promise<void> = Promise.resolve();
+
+function enqueueTrackingWrite<T>(task: () => Promise<T>): Promise<T> {
+  const run = firestoreWriteQueue.then(task, task);
+  firestoreWriteQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+function readLocalFlag(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeLocalFlag(key: string, present: boolean) {
+  try {
+    if (present) {
+      localStorage.setItem(key, '1');
+    } else {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
+function isRecoverableMissingOrDeniedError(err: unknown): boolean {
   const code = (err as { code?: string })?.code;
-  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
   return (
     code === 'not-found' ||
-    msg.toLowerCase().includes('no document to update') ||
-    msg.toLowerCase().includes('not_found')
+    code === 'permission-denied' ||
+    code === 'already-exists' ||
+    msg.includes('no document to update') ||
+    msg.includes('not_found') ||
+    msg.includes('insufficient permissions') ||
+    msg.includes('already exists')
   );
 }
 
@@ -253,8 +290,32 @@ async function upsertVisitorDoc(params: {
   const browserFamily = detectBrowserFamily();
   const hostOrigin = detectHostOrigin();
   const safeTab = (params.tab || 'overview').slice(0, 40);
+  const markerKey = `${VISITOR_DOC_INIT_PREFIX}${params.visitorId}`;
 
-  try {
+  const tryCreate = async (): Promise<boolean> => {
+    await setDoc(ref, {
+      visitorId: params.visitorId,
+      firstSeenAt: serverTimestamp(),
+      lastSeenAt: serverTimestamp(),
+      visitCount: 1,
+      pageViews: 1,
+      auditCount: 0,
+      deviceType,
+      browserFamily,
+      hostOrigin,
+      lastPath: safeTab,
+    });
+    writeLocalFlag(markerKey, true);
+    if (params.isAudit) {
+      await updateDoc(ref, {
+        lastSeenAt: serverTimestamp(),
+        auditCount: increment(1),
+      }).catch(() => {});
+    }
+    return true;
+  };
+
+  const tryUpdate = async (): Promise<boolean> => {
     await updateDoc(ref, {
       lastSeenAt: serverTimestamp(),
       deviceType,
@@ -265,28 +326,38 @@ async function upsertVisitorDoc(params: {
       ...(params.isPageView ? { pageViews: increment(1) } : {}),
       ...(params.isAudit ? { auditCount: increment(1) } : {}),
     });
+    writeLocalFlag(markerKey, true);
     return false;
-  } catch (err) {
-    if (isNotFoundFirestoreError(err)) {
-      try {
-        await setDoc(ref, {
-          visitorId: params.visitorId,
-          firstSeenAt: serverTimestamp(),
-          lastSeenAt: serverTimestamp(),
-          visitCount: 1,
-          pageViews: 1,
-          auditCount: 0,
-          deviceType,
-          browserFamily,
-          hostOrigin,
-          lastPath: safeTab,
-        });
-        return true;
-      } catch (createErr) {
-        handleFirestoreError(createErr, OperationType.CREATE, path);
+  };
+
+  const knownInitialized = readLocalFlag(markerKey);
+  if (knownInitialized) {
+    try {
+      return await tryUpdate();
+    } catch (err) {
+      if (isRecoverableMissingOrDeniedError(err)) {
+        writeLocalFlag(markerKey, false);
+        try {
+          return await tryCreate();
+        } catch (createErr) {
+          handleFirestoreError(createErr, OperationType.CREATE, path);
+        }
       }
+      handleFirestoreError(err, OperationType.UPDATE, path);
     }
-    handleFirestoreError(err, OperationType.UPDATE, path);
+  } else {
+    try {
+      return await tryCreate();
+    } catch (createErr) {
+      if (isRecoverableMissingOrDeniedError(createErr)) {
+        try {
+          return await tryUpdate();
+        } catch (updateErr) {
+          handleFirestoreError(updateErr, OperationType.UPDATE, path);
+        }
+      }
+      handleFirestoreError(createErr, OperationType.CREATE, path);
+    }
   }
 }
 
@@ -300,6 +371,7 @@ async function upsertDailyStatsDoc(params: {
   const dayKey = getUtcDayKey();
   const path = `site_daily_stats/${dayKey}`;
   const ref = doc(db, 'site_daily_stats', dayKey);
+  const markerKey = `${DAILY_DOC_INIT_PREFIX}${dayKey}`;
 
   const updates: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
@@ -310,26 +382,56 @@ async function upsertDailyStatsDoc(params: {
   if (params.isStatementAudit) updates.statementAudits = increment(1);
   if (params.isAnalystAsk) updates.analystQueries = increment(1);
 
-  try {
+  const tryCreate = async () => {
+    await setDoc(ref, {
+      dayKey,
+      uniqueNewVisitors: params.isTrulyNewVisitor ? 1 : 0,
+      sessions: params.isNewSession ? 1 : 0,
+      pageViews: params.isPageView ? 1 : 0,
+      statementAudits: params.isStatementAudit ? 1 : 0,
+      analystQueries: params.isAnalystAsk ? 1 : 0,
+      updatedAt: serverTimestamp(),
+    });
+    writeLocalFlag(markerKey, true);
+  };
+
+  const tryUpdate = async () => {
     await updateDoc(ref, updates);
-  } catch (err) {
-    if (isNotFoundFirestoreError(err)) {
-      try {
-        await setDoc(ref, {
-          dayKey,
-          uniqueNewVisitors: params.isTrulyNewVisitor ? 1 : 0,
-          sessions: params.isNewSession ? 1 : 0,
-          pageViews: params.isPageView ? 1 : 0,
-          statementAudits: params.isStatementAudit ? 1 : 0,
-          analystQueries: params.isAnalystAsk ? 1 : 0,
-          updatedAt: serverTimestamp(),
-        });
-        return;
-      } catch (createErr) {
-        handleFirestoreError(createErr, OperationType.CREATE, path);
+    writeLocalFlag(markerKey, true);
+  };
+
+  const knownInitialized = readLocalFlag(markerKey);
+  if (knownInitialized) {
+    try {
+      await tryUpdate();
+      return;
+    } catch (err) {
+      if (isRecoverableMissingOrDeniedError(err)) {
+        writeLocalFlag(markerKey, false);
+        try {
+          await tryCreate();
+          return;
+        } catch (createErr) {
+          handleFirestoreError(createErr, OperationType.CREATE, path);
+        }
       }
+      handleFirestoreError(err, OperationType.UPDATE, path);
     }
-    handleFirestoreError(err, OperationType.UPDATE, path);
+  } else {
+    try {
+      await tryCreate();
+      return;
+    } catch (createErr) {
+      if (isRecoverableMissingOrDeniedError(createErr)) {
+        try {
+          await tryUpdate();
+          return;
+        } catch (updateErr) {
+          handleFirestoreError(updateErr, OperationType.UPDATE, path);
+        }
+      }
+      handleFirestoreError(createErr, OperationType.CREATE, path);
+    }
   }
 }
 
@@ -355,82 +457,94 @@ async function appendSiteEvent(params: {
 }
 
 export async function trackVisitorSessionStart(initialTab: string): Promise<void> {
-  const identity = await getOrInitVisitorIdentity();
+  return enqueueTrackingWrite(async () => {
+    const identity = await getOrInitVisitorIdentity();
 
-  let alreadyTrackedThisTabSession = false;
-  try {
-    alreadyTrackedThisTabSession =
-      sessionStorage.getItem(SESSION_INIT_MARKER_KEY) === identity.sessionId;
-  } catch {
-    alreadyTrackedThisTabSession = false;
-  }
+    let alreadyTrackedThisTabSession = false;
+    try {
+      alreadyTrackedThisTabSession =
+        sessionStorage.getItem(SESSION_INIT_MARKER_KEY) === identity.sessionId;
+    } catch {
+      alreadyTrackedThisTabSession = false;
+    }
 
-  const isNewSession = identity.isNewSession || !alreadyTrackedThisTabSession;
-  if (!isNewSession) return;
+    const isNewSession = identity.isNewSession || !alreadyTrackedThisTabSession;
+    if (!isNewSession) return;
 
-  try {
-    sessionStorage.setItem(SESSION_INIT_MARKER_KEY, identity.sessionId);
-  } catch {
-    // Ignore
-  }
+    try {
+      sessionStorage.setItem(SESSION_INIT_MARKER_KEY, identity.sessionId);
+    } catch {
+      // Ignore
+    }
 
-  const isTrulyNewVisitor = await upsertVisitorDoc({
-    visitorId: identity.visitorId,
-    isNewSession: true,
-    isPageView: true,
-    isAudit: false,
-    tab: initialTab,
+    try {
+      const isTrulyNewVisitor = await upsertVisitorDoc({
+        visitorId: identity.visitorId,
+        isNewSession: true,
+        isPageView: true,
+        isAudit: false,
+        tab: initialTab,
+      });
+
+      await Promise.all([
+        upsertDailyStatsDoc({
+          isTrulyNewVisitor,
+          isNewSession: true,
+          isPageView: true,
+          isStatementAudit: false,
+          isAnalystAsk: false,
+        }),
+        appendSiteEvent({
+          visitorId: identity.visitorId,
+          eventType: 'session_start',
+          tab: initialTab,
+        }),
+      ]);
+    } catch {
+      // Silent fail if browser privacy/network blocks telemetry
+    }
   });
-
-  await Promise.all([
-    upsertDailyStatsDoc({
-      isTrulyNewVisitor,
-      isNewSession: true,
-      isPageView: true,
-      isStatementAudit: false,
-      isAnalystAsk: false,
-    }),
-    appendSiteEvent({
-      visitorId: identity.visitorId,
-      eventType: 'session_start',
-      tab: initialTab,
-    }),
-  ]);
 }
 
 export async function trackAppEvent(
   eventType: Exclude<TrackedEventType, 'session_start'>,
   tab: string
 ): Promise<void> {
-  const identity = await getOrInitVisitorIdentity();
-  const isPageView = eventType === 'page_view';
-  const isStatementAudit = eventType === 'statement_audit';
-  const isAnalystAsk = eventType === 'analyst_ask';
-  const isAudit = isStatementAudit || isAnalystAsk;
+  return enqueueTrackingWrite(async () => {
+    const identity = await getOrInitVisitorIdentity();
+    const isPageView = eventType === 'page_view';
+    const isStatementAudit = eventType === 'statement_audit';
+    const isAnalystAsk = eventType === 'analyst_ask';
+    const isAudit = isStatementAudit || isAnalystAsk;
 
-  const isTrulyNewVisitor = await upsertVisitorDoc({
-    visitorId: identity.visitorId,
-    isNewSession: false,
-    isPageView,
-    isAudit,
-    tab,
+    try {
+      const isTrulyNewVisitor = await upsertVisitorDoc({
+        visitorId: identity.visitorId,
+        isNewSession: false,
+        isPageView,
+        isAudit,
+        tab,
+      });
+
+      await upsertDailyStatsDoc({
+        isTrulyNewVisitor,
+        isNewSession: false,
+        isPageView,
+        isStatementAudit,
+        isAnalystAsk,
+      });
+
+      if (!isPageView) {
+        await appendSiteEvent({
+          visitorId: identity.visitorId,
+          eventType,
+          tab,
+        });
+      }
+    } catch {
+      // Silent fail if browser privacy/network blocks telemetry
+    }
   });
-
-  await upsertDailyStatsDoc({
-    isTrulyNewVisitor,
-    isNewSession: false,
-    isPageView,
-    isStatementAudit,
-    isAnalystAsk,
-  });
-
-  if (!isPageView) {
-    await appendSiteEvent({
-      visitorId: identity.visitorId,
-      eventType,
-      tab,
-    });
-  }
 }
 
 function toEpochMs(value: unknown): number {
